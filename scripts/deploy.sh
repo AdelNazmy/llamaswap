@@ -57,7 +57,7 @@
 #   ./scripts/deploy.sh --no-audio --no-image # base only
 #   ./scripts/deploy.sh --verify              # also smoke-test after start
 #   ./scripts/deploy.sh --publish             # deploy, then tag + push the
-#                                             # image (rocm_cuda tag)
+#                                             # image (rocm_cuda + latest)
 #
 # Env:
 #   LLAMASWAP_PORT        proxy port to health-check (default: 11434)
@@ -178,7 +178,8 @@ Options:
   --publish       after a successful deploy, tag + push the image to Docker
                   Hub (LLAMASWAP_IMAGE/LLAMASWAP_TAG, default
                   adelnazmy2002/llamaswap:rocm_cuda; refuses a dirty work
-                  tree, needs docker login)
+                  tree, needs docker login). :latest is refreshed with the
+                  same image unless LLAMASWAP_PUBLISH_LATEST=0.
   --no-opencode   skip installing the llamaswap provider + skills into the
                   default opencode config (~/.config/opencode)
   -h, --help      show this help
@@ -700,6 +701,10 @@ fi
 if [ "$PUBLISH" = 1 ]; then
     IMAGE_PUB="${LLAMASWAP_IMAGE:-adelnazmy2002/llamaswap}"
     TAG_PUB="${LLAMASWAP_TAG:-rocm_cuda}"
+    # :latest is refreshed with the same image by default so Hub pulls of
+    # "latest" always track the most recent publish; opt out with
+    # LLAMASWAP_PUBLISH_LATEST=0 to move only the versioned tag.
+    LATEST="${LLAMASWAP_PUBLISH_LATEST:-1}"
     if [ -n "$(git status --porcelain)" ]; then
         echo "deploy: --publish refused: work tree is dirty; commit first" >&2
         echo "       (the published image must be reproducible from a commit)" >&2
@@ -710,4 +715,11 @@ if [ "$PUBLISH" = 1 ]; then
     echo "==> publish: push $IMAGE_PUB:$TAG_PUB"
     docker push "$IMAGE_PUB:$TAG_PUB"
     echo "==> published $IMAGE_PUB:$TAG_PUB"
+    if [ "$LATEST" = 1 ]; then
+        echo "==> publish: tag llamaswap:local -> $IMAGE_PUB:latest"
+        docker tag llamaswap:local "$IMAGE_PUB:latest"
+        echo "==> publish: push $IMAGE_PUB:latest"
+        docker push "$IMAGE_PUB:latest"
+        echo "==> published $IMAGE_PUB:latest (= $TAG_PUB)"
+    fi
 fi
