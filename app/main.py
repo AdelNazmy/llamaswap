@@ -547,7 +547,7 @@ def _resident_config(request: Request, role: str) -> Optional[ModelConfig]:
     mgr = _role_manager(request, role)
     if role != "llm":
         return mgr.current_config
-    name = mgr.current_name()
+    name = mgr.current_name
     if not name:
         return None
     try:
@@ -576,7 +576,7 @@ def _conflicting_unloads(
             # means nothing to unload. An unresolvable name (registry
             # reload race) returns None from _resident_config and
             # conflicts, so it is still unloaded.
-            if not mgr.current_name():
+            if not mgr.current_name:
                 continue
             if _gpu_conflicts(target, _resident_config(request, role)):
                 coros.append(mgr.unload())
