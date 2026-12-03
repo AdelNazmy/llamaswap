@@ -5,7 +5,7 @@
 # that change between releases are stamped on top, mirroring the tail of
 # the base Dockerfile so a full rebuild and an update produce the same
 # image layout.
-ARG BASE_IMAGE=adelnazmy2002/llamaswap:latest
+ARG BASE_IMAGE=adelnazmy2002/llamaswap:rocm_cuda
 
 FROM ${BASE_IMAGE}
 

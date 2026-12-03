@@ -1,0 +1,39 @@
+# Combined GPU overlay for dual-vendor (AMD ROCm + NVIDIA CUDA) hosts — the
+# contents of docker-compose.gpu-rocm.yml and docker-compose.gpu-nvidia.yml
+# stacked under a single -f so one command brings up the full stack:
+#
+#   docker compose -f docker-compose.hub.yml -f docker-compose.gpu-rocm_cuda.yml up -d
+#   docker compose -f docker-compose.yml     -f docker-compose.gpu-rocm_cuda.yml up -d
+#
+# scripts/deploy.sh reaches the same result automatically by stacking the
+# two per-vendor overlays (it detects each vendor independently).
+#
+# NVIDIA side requires nvidia-container-toolkit on the host (one-time:
+#   sudo apt-get install -y nvidia-container-toolkit
+#   sudo nvidia-ctk runtime configure --runtime=docker
+#   sudo systemctl restart docker
+# ). The toolkit injects the driver userland scoped by
+# NVIDIA_DRIVER_CAPABILITIES: compute (libcuda for the GGML_CUDA backends),
+# utility (nvidia-smi), graphics (the NVIDIA Vulkan ICD so the
+# llama-vulkan-server and the dual-backend sd-server can target the
+# GeForce). The AMD side needs only the device nodes — the ROCm userland is
+# baked into the image from the host's install.
+#
+# The published Hub image (adelnazmy2002/llamaswap:rocm_cuda, triple-stack:
+# ROCm + CUDA + Vulkan) needs exactly this on a dual-GPU machine; on a
+# single-vendor host stack only the matching per-vendor overlay instead.
+services:
+  llamaswap:
+    environment:
+      NVIDIA_DRIVER_CAPABILITIES: "compute,utility,graphics"
+    devices:
+      - /dev/kfd:/dev/kfd
+      - /dev/dri:/dev/dri
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities:
+                - gpu

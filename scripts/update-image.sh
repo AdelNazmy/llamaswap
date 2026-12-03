@@ -28,7 +28,7 @@
 #
 # Env:
 #   LLAMASWAP_IMAGE   repo/name to publish (default: adelnazmy2002/llamaswap)
-#   LLAMASWAP_TAG     tag to publish (default: latest)
+#   LLAMASWAP_TAG     tag to publish (default: rocm_cuda)
 #   LLAMASWAP_DOCKERFILE  update Dockerfile (default: Dockerfile.update)
 
 set -eu
@@ -37,7 +37,7 @@ ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
 cd "$ROOT"
 
 IMAGE="${LLAMASWAP_IMAGE:-adelnazmy2002/llamaswap}"
-TAG="${LLAMASWAP_TAG:-latest}"
+TAG="${LLAMASWAP_TAG:-rocm_cuda}"
 DOCKERFILE="${LLAMASWAP_DOCKERFILE:-Dockerfile.update}"
 PULL=0
 PUSH=1

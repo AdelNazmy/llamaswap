@@ -2,10 +2,18 @@
 #
 #   docker compose -f docker-compose.hub.yml up -d
 #
-# The published image (docker.io/adelnazmy2002/llamaswap:latest) already
-# contains the audio/image overlay binaries — audiocpp_server (TTS/ASR/music,
-# incl. minimax_music3), whisper-server and sd-server (FLUX + Qwen-Image 2.1)
-# — so no opt-in overlays are needed and nothing is compiled locally.
+# The published image (docker.io/adelnazmy2002/llamaswap:rocm_cuda) is the
+# TRIPLE-STACK build — ROCm runtime closure, CUDA runtime closure
+# (libcudart/libcublas/libcublasLt/libcufft) and Vulkan (RADV + libEGL/GLX
+# glue for the NVIDIA ICD) — with all backends stamped in:
+# llama-server (CUDA), llama-vulkan-server (Vulkan, device-pinnable),
+# llama-prism-server, luce_server (Inkling, HIP), radiance (HIP),
+# audiocpp_server (TTS/ASR/music, CUDA incl. minimax_music3),
+# whisper-server and the dual-backend sd-server (CUDA + Vulkan: FLUX runs
+# diffusion/VAE on cuda0 and its T5 text encoder on vulkan1 = the AMD
+# card). No opt-in overlays are needed and nothing is compiled locally.
+# GPU access is still per-vendor — see the overlay section at the bottom
+# (dual-GPU hosts: docker-compose.gpu-rocm_cuda.yml stacks both).
 #
 # What is NOT in the image: model weights (~30 GB). Same as the local
 # deployment, they live in /opt/models on the host; point the volume at an
@@ -40,16 +48,22 @@
 # not run from a checkout.
 #
 # Requirements: Docker, the model weights volume, and — for GPU inference —
-# the vendor overlay: docker-compose.gpu-rocm.yml on AMD/ROCm hosts,
-# docker-compose.gpu-nvidia.yml on NVIDIA hosts (this file reserves no GPU
-# itself; the image ships the ROCm runtime libs, so the ROCm overlay only
-# adds the device nodes + the host's ROCm install).
+# the vendor overlay (this file reserves no GPU itself). The image carries
+# all three runtime stacks, so the overlay only exposes device nodes:
+#   docker compose -f docker-compose.hub.yml -f docker-compose.gpu-rocm.yml up -d
+#   docker compose -f docker-compose.hub.yml -f docker-compose.gpu-nvidia.yml up -d
+# Dual-vendor (rocm_cuda) hosts — both at once under a single -f:
+#   docker compose -f docker-compose.hub.yml -f docker-compose.gpu-rocm_cuda.yml up -d
+# The NVIDIA side needs nvidia-container-toolkit (the overlay sets
+# NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics so the toolkit
+# injects libcuda + the NVIDIA Vulkan ICD); the AMD side needs only
+# /dev/kfd + /dev/dri (the ROCm userland ships in the image).
 
 services:
   llamaswap:
-    # Same image that adelnazmy2002/llamaswap:latest publishes —
-    # pulled from Docker Hub, never built locally.
-    image: adelnazmy2002/llamaswap:latest
+    # Published under the rocm_cuda tag — the triple-stack build (ROCm +
+    # CUDA + Vulkan) for the dual-GPU deployment.
+    image: adelnazmy2002/llamaswap:rocm_cuda
     # Use the checkout's entrypoint (the published image may predate it);
     # it sniffs the Strata version pins off the mounted install. Compose
     # clears the image CMD when an entrypoint is set, so repeat it here.

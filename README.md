@@ -493,12 +493,12 @@ command, from a clean tree:
 
 The script refuses a dirty work tree (the image must match a commit),
 warns when `HEAD` is not pushed, smoke-tests the built image itself
-(import + uvicorn boot + `/health`), and pushes `adelnazmy2002/llamaswap:latest`
+(import + uvicorn boot + `/health`), and pushes `adelnazmy2002/llamaswap:rocm_cuda`
 (override with `LLAMASWAP_IMAGE` / `LLAMASWAP_TAG`; `--pull` re-pulls the
 base image first so an update builds on the newest published state). A
 genuine rebuild from scratch — new binaries or dependency changes — stays
 with `./scripts/deploy.sh --build-only` on a machine that has the `/opt`
-host builds, then `docker tag llamaswap:local adelnazmy2002/llamaswap:latest && docker push adelnazmy2002/llamaswap:latest`.
+host builds, then `docker tag llamaswap:local adelnazmy2002/llamaswap:rocm_cuda && docker push adelnazmy2002/llamaswap:rocm_cuda`.
 
 ### Model weights on a new machine
 
