@@ -13,7 +13,7 @@ services:
         # They are stamped into the image at /opt/radiance (engine bin/ +
         # start.sh + qwen.yaml side by side).
         radiance-bin: /opt/radiance
-        radiance-src: /home/adnathan/radiance
+        radiance-src: /opt/radiance
         # LLVM OpenMP runtime for the radiance CPU kernel plugins
         # (share/radiance/kernels/libavx.so, libref.so), which NEEDED the
         # unversioned libomp.so. The pinned ROCm 7.2.3 stage does not ship
@@ -40,6 +40,27 @@ services:
         # same version is a different build — mixing them aborts llama-server
         # at the first GEMM. Never stamp these libs from a registry stage.
         rocm-closure: ./build/rocm-closure
+        # CUDA 13.5 runtime closure (libcudart/libcublas/libcublasLt) for the
+        # host-built GGML_CUDA servers (llama.cpp, prism, audio.cpp,
+        # whisper.cpp, stable-diffusion.cpp), staged by
+        # scripts/stamp-cuda-closure.sh from the HOST toolkit. The NVIDIA
+        # DRIVER userland (libcuda.so.1) is deliberately NOT stamped —
+        # nvidia-container-toolkit injects the matching version at runtime
+        # (docker-compose.gpu-nvidia.yml). Re-stamp on CUDA upgrades.
+        cuda-closure: ./build/cuda-closure
+        # Vulkan fork build (GGML_VULKAN=1, /opt/llama_vulkan.cpp): stamped
+        # as llama-vulkan-server. No model yaml points at it yet.
+        llamacpp-vulkan-bin: /opt/llama_vulkan.cpp/build/bin
+        # Lucebox engine (Inkling-2-Mini backend): HIP server + ggml .so
+        # tree + share dirs, staged by scripts/stamp-lucebox.sh into
+        # server/ (-> /opt/lucebox/server/build-hip) and source-share/
+        # (-> /opt/lucebox/share).
+        lucebox-build: ./build/lucebox-closure
+        # uv binary (stamped from the host by deploy.sh into build/uv/):
+        # the image installs requirements.txt with uv's parallel downloads;
+        # empty context on hosts without uv -> the Dockerfile falls back to
+        # pip.
+        uv-bin: ./build/uv
     init: true
     container_name: llamaswap
     restart: unless-stopped
@@ -111,11 +132,17 @@ services:
       - ./backend:/app/backend
       # Token usage totals (data/llamaswap_tokens.db) survive recreation.
       - ./data:/app/data
-    # GPU exposure is vendor-specific (the stamped host binaries are built
-    # for exactly one vendor) — stack the matching overlay, which
-    # scripts/deploy.sh does automatically after detecting the host's GPU:
+    # GPU exposure is per-vendor; a host can have SEVERAL vendors at once
+    # (this deployment: AMD R9700 + RTX 4070 Ti SUPER), so stack EVERY
+    # matching overlay — scripts/deploy.sh detects each vendor independently
+    # and adds all of them; direct `docker compose` users pass multiple -f:
     #   docker-compose.gpu-nvidia.yml — NVIDIA: device reservations
-    #   docker-compose.gpu-rocm.yml   — AMD/ROCm: /dev/kfd + /dev/dri +
-    #                                           the host ROCm install
-    # Without a GPU overlay the stack still runs, but the GPU backends
+    #           (nvidia-container-toolkit; injects libcuda + the NVIDIA
+    #            Vulkan ICD via NVIDIA_DRIVER_CAPABILITIES)
+    #   docker-compose.gpu-rocm.yml   — AMD/ROCm: /dev/kfd + /dev/dri
+    #           (the ROCm userland is baked into the image)
+    # The vendor backends then sort themselves: GGML_CUDA servers see only
+    # the NVIDIA card, HIP servers (radiance, lucebox) only the AMD card,
+    # and the Vulkan server both (pin via GGML_VK_VISIBLE_DEVICES).
+    # Without any GPU overlay the stack still runs, but the GPU backends
     # start CPU-only.

@@ -21,13 +21,17 @@
 # (--no-strata silences the check, --strata makes missing files an error).
 #
 # GPU: docker-compose.yml reserves no GPU itself — GPU exposure is a
-# vendor-specific overlay. deploy.sh detects the host's GPU (nvidia-smi /
-# rocm-smi) and stacks docker-compose.gpu-nvidia.yml (device reservations,
-# needs nvidia-container-toolkit) or docker-compose.gpu-rocm.yml (/dev/kfd +
-# /dev/dri only — the ROCm userland is baked into the image from the pinned
-# stage, so the overlay must NOT mount the host's /opt/rocm over it).
-# Direct `docker compose` users add the matching -f; without an overlay the
-# GPU backends start CPU-only.
+# vendor-specific overlay. deploy.sh detects EACH vendor independently
+# (nvidia-smi / rocm-smi / amd-smi) and stacks EVERY matching overlay —
+# a dual-vendor host (AMD + NVIDIA) needs both, and first-match detection
+# would leave the other vendor's card invisible to the container:
+# docker-compose.gpu-nvidia.yml (device reservations via
+# nvidia-container-toolkit, which also injects the driver userland +
+# NVIDIA Vulkan ICD) and/or docker-compose.gpu-rocm.yml (/dev/kfd +
+# /dev/dri only — the ROCm userland is baked into the image, so the
+# overlay must NOT mount the host's /opt/rocm over it).
+# Direct `docker compose` users add the matching -f files themselves;
+# without any overlay the GPU backends start CPU-only.
 #
 # Nothing is compiled inside the image — every backend is built on the HOST
 # first and stamped in via compose `additional_contexts` (see the README
@@ -228,6 +232,15 @@ require_x() {
 
 require_x /opt/llama.cpp/build/bin/llama-server
 
+# The Vulkan fork (GGML_VULKAN=1, /opt/llama_vulkan.cpp) is stamped as
+# llama-vulkan-server — no model yaml points at it yet, but the image
+# always carries it, so the binary must exist.
+require_x /opt/llama_vulkan.cpp/build/bin/llama-server
+
+# Lucebox (Inkling-2-Mini engine, backend/Inkling-2-Mini.yaml): HIP build
+# staged by scripts/stamp-lucebox.sh.
+require_x /opt/lucebox/server/build-hip/luce_server
+
 # The Prism fork (llama_prism.cpp) is OPTIONAL. The Dockerfile always copies
 # a llama-server from the prism context (docker-compose*.yml point it at
 # /opt/llama_prism.cpp/build/bin), so that context must resolve — when the
@@ -256,12 +269,17 @@ if [ ! -d /opt/radiance/share/radiance ]; then
     MISSING=1
 fi
 for f in start.sh qwen.yaml; do
-    if [ ! -f "$HOME/radiance/$f" ]; then
-        echo "deploy: missing radiance source file: $HOME/radiance/$f" >&2
+    if [ ! -f "/opt/radiance/$f" ]; then
+        echo "deploy: missing radiance source file: /opt/radiance/$f" >&2
         MISSING=1
     fi
 done
-
+for f in start_inkling.sh inkling.yaml; do
+    if [ ! -f "/opt/radiance/$f" ]; then
+        echo "deploy: missing radiance source file: /opt/radiance/$f" >&2
+        MISSING=1
+    fi
+done
 if [ "$INCLUDE_AUDIO" = 1 ]; then
     require_x /opt/audio.cpp/build/bin/audiocpp_server
     require_x /opt/whisper.cpp/build/bin/whisper-server
@@ -350,21 +368,27 @@ if [ "$MISSING" = 1 ]; then
 fi
 
 # GPU exposure is a per-vendor overlay (docker-compose.gpu-nvidia.yml /
-# docker-compose.gpu-rocm.yml); detect the vendor and remember the overlay
-# for the FILES assembly below. Probe with the canonical SMI of each vendor:
-# 'amd-smi -L' does not exist (ROCm's amd-smi takes subcommands, and a venv
-# 'amd-smi' may shadow it on PATH), so use rocm-smi for AMD. No GPU found
-# -> no overlay; the GPU backends would start CPU-only.
-GPU_OVERLAY=
+# docker-compose.gpu-rocm.yml); detect EACH vendor independently and stack
+# every matching overlay — dual-vendor hosts (AMD + NVIDIA) need both, and
+# first-match detection would silently leave one card out of the container.
+# Probe with the canonical SMI of each vendor: 'amd-smi -L' does not exist
+# (ROCm's amd-smi takes subcommands, and a venv 'amd-smi' may shadow it on
+# PATH), so use rocm-smi for AMD. No GPU at all -> no overlay; the GPU
+# backends would start CPU-only.
+GPU_OVERLAYS=""
 if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
-    GPU_OVERLAY=gpu-nvidia
-elif command -v rocm-smi >/dev/null 2>&1 \
+    GPU_OVERLAYS="$GPU_OVERLAYS gpu-nvidia"
+fi
+if command -v rocm-smi >/dev/null 2>&1 \
         && rocm-smi --showproductname >/dev/null 2>&1; then
-    GPU_OVERLAY=gpu-rocm
+    GPU_OVERLAYS="$GPU_OVERLAYS gpu-rocm"
 elif command -v amd-smi >/dev/null 2>&1 && amd-smi list >/dev/null 2>&1; then
-    GPU_OVERLAY=gpu-rocm
-else
+    GPU_OVERLAYS="$GPU_OVERLAYS gpu-rocm"
+fi
+if [ -z "$GPU_OVERLAYS" ]; then
     echo "deploy: warning: no GPU visible; GPU backends will run CPU-only" >&2
+else
+    echo "==> GPU overlays:$GPU_OVERLAYS"
 fi
 
 # --- ROCm runtime closure staging --------------------------------------------
@@ -380,6 +404,46 @@ if [ -d /opt/rocm/lib ]; then
 else
     echo "==> no host ROCm; skipping runtime closure staging"
     mkdir -p "$ROOT/build/rocm-closure"
+fi
+
+# --- CUDA runtime closure staging ---------------------------------------------
+# The GGML_CUDA servers (llama/prism/audio/whisper/sd) NEEDED libcudart +
+# libcublas{,Lt} at load time; the image stamps them from the HOST toolkit
+# via scripts/stamp-cuda-closure.sh into build/cuda-closure/ (the
+# 'cuda-closure' context). The DRIVER (libcuda.so.1) is not staged —
+# nvidia-container-toolkit injects it at runtime. Non-CUDA hosts stage an
+# empty context; builds stay green.
+if [ -d /usr/local/cuda/lib64 ]; then
+    echo "==> staging CUDA runtime closure"
+    sh "$ROOT/scripts/stamp-cuda-closure.sh"
+else
+    echo "==> no host CUDA toolkit; skipping CUDA closure staging"
+    mkdir -p "$ROOT/build/cuda-closure"
+fi
+
+# --- lucebox runtime staging ---------------------------------------------------
+# The Inkling-2-Mini engine is a HIP build whose absolute RPATH pins the
+# in-container tree to /opt/lucebox/server/build-hip; scripts/
+# stamp-lucebox.sh stages binary + ggml .so tree + share dirs into
+# build/lucebox-closure/ (the 'lucebox-build' context). No lucebox build ->
+# empty context (deploy's require_x above already aborted on that path).
+if [ -x /opt/lucebox/server/build-hip/luce_server ]; then
+    echo "==> staging lucebox runtime"
+    sh "$ROOT/scripts/stamp-lucebox.sh"
+else
+    echo "==> no lucebox build; skipping lucebox staging"
+    mkdir -p "$ROOT/build/lucebox-closure"
+fi
+
+# --- uv staging -----------------------------------------------------------------
+# The image installs requirements.txt with uv (parallel downloads; plain pip
+# was the long pole of every rebuild on a slow PyPI link). The binary is
+# stamped from the HOST into build/uv/ (the 'uv-bin' context); a host
+# without uv stages an empty context and the Dockerfile falls back to pip.
+mkdir -p "$ROOT/build/uv"
+if command -v uv >/dev/null 2>&1; then
+    echo "==> staging uv ($(uv --version 2>/dev/null | head -n1))"
+    cp -L "$(command -v uv)" "$ROOT/build/uv/uv"
 fi
 
 # --- build in order: base -> audio -> image ---------------------------------
@@ -516,7 +580,10 @@ fi
 
 # --- start ------------------------------------------------------------------
 FILES="-f docker-compose.yml"
-[ -n "$GPU_OVERLAY" ] && FILES="$FILES -f docker-compose.$GPU_OVERLAY.yml"
+# Every detected vendor gets its own overlay stacked on top.
+for overlay in $GPU_OVERLAYS; do
+    FILES="$FILES -f docker-compose.$overlay.yml"
+done
 [ "$INCLUDE_AUDIO" = 1 ] && FILES="$FILES -f docker-compose.audio.yml"
 [ "$INCLUDE_IMAGE" = 1 ] && FILES="$FILES -f docker-compose.image.yml"
 [ "$INCLUDE_STRATA" = 1 ] && FILES="$FILES -f docker-compose.strata.yml"

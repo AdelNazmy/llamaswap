@@ -1,14 +1,31 @@
 # GPU overlay for NVIDIA hosts: reserves every NVIDIA GPU for the
-# llamaswap container (requires nvidia-container-toolkit).
-# scripts/deploy.sh stacks this automatically when it detects an NVIDIA
-# host; direct `docker compose` users add it with -f:
+# llamaswap container (requires nvidia-container-toolkit — one-time host
+# setup:
+#   sudo apt-get install -y nvidia-container-toolkit
+#   sudo nvidia-ctk runtime configure --runtime=docker
+#   sudo systemctl restart docker
+# ). scripts/deploy.sh stacks this overlay automatically whenever it
+# detects an NVIDIA host; direct `docker compose` users add it with -f:
 #
 #   docker compose -f docker-compose.yml -f docker-compose.gpu-nvidia.yml up -d
+#
+# The toolkit injects the HOST's driver userland at runtime, scoped by
+# NVIDIA_DRIVER_CAPABILITIES below:
+#   compute  — libcuda.so.1 + friends (the GGML_CUDA backends' real device
+#              interface; the libcudart/libcublas closure is baked into the
+#              image from the host toolkit)
+#   utility  — nvidia-smi
+#   graphics — the NVIDIA Vulkan ICD (nvidia_icd.json + libGLX_nvidia.so.0)
+#              so the GGML_VULKAN build (llama-vulkan-server) can also
+#              target the GeForce; pin with GGML_VK_VISIBLE_DEVICES
+#              (RADV on the AMD card is baked via mesa-vulkan-drivers).
 #
 # Without a GPU overlay the stack still runs — the GPU backends just start
 # CPU-only.
 services:
   llamaswap:
+    environment:
+      NVIDIA_DRIVER_CAPABILITIES: "compute,utility,graphics"
     deploy:
       resources:
         reservations:

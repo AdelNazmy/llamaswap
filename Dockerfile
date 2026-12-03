@@ -42,6 +42,23 @@ RUN apt-get update \
         zlib1g \
         libzstd1 \
         ffmpeg \
+        # Vulkan stack: the loader (libvulkan1) plus RADV (mesa-vulkan-drivers,
+        # radeon_icd.x86_64.json) so the GGML_VULKAN build can drive the AMD
+        # card through /dev/dri (gpu-rocm overlay). Same distro pool as the
+        # host (ubuntu 26.04), so the RADV version matches the host's Mesa.
+        # The NVIDIA Vulkan ICD is NOT baked — nvidia-container-toolkit
+        # injects it with the driver userland at runtime (gpu-nvidia
+        # overlay, NVIDIA_DRIVER_CAPABILITIES=...graphics).
+        libvulkan1 \
+        mesa-vulkan-drivers \
+        # luce_server's ggml (GGML_CURL) NEEDEDs libcurl.so.4 at load time.
+        libcurl4t64 \
+        # NVIDIA's GLX-based Vulkan ICD (toolkit-injected libGLX_nvidia.so.0)
+        # dlopens libxcb-glx AND libEGL.so.1 during driver init; without
+        # either, vk_icdGetInstanceProcAddr returns NULL for vkCreateInstance
+        # and the GeForce never enumerates. (libEGL is the GLVND loader.)
+        libxcb-glx0 \
+        libegl1 \
     && rm -rf /var/lib/apt/lists/* \
     && python3 -m venv /opt/venv
 
@@ -86,6 +103,15 @@ COPY --from=rocm-hipblaslt-tensile ./rocisa  /opt/rocm/lib/hipblaslt/rocisa/
 
 RUN printf '/opt/rocm/lib\n' > /etc/ld.so.conf.d/rocm.conf && ldconfig
 
+# CUDA runtime closure the host-built GGML_CUDA binaries load at startup
+# (llama-server, llama-prism-server, audiocpp_server, whisper-server,
+# sd-server: libcudart.so.13 + libcublas.so.13 + libcublasLt.so.13). Stamped
+# from the HOST toolkit by scripts/stamp-cuda-closure.sh (the 'cuda-closure'
+# context). libcuda.so.1 is NOT here — it is the driver userland, injected
+# at runtime by nvidia-container-toolkit from the host (gpu-nvidia overlay).
+COPY --from=cuda-closure ./ /usr/local/cuda/lib64/
+RUN printf '/usr/local/cuda/lib64\n' > /etc/ld.so.conf.d/cuda.conf && ldconfig
+
 COPY --from=llamacpp-bin ./llama-server /opt/llama.cpp/build/bin/llama-server
 # The Prism fork is optional: when the host has no llama_prism.cpp build,
 # scripts/deploy.sh stamps the plain llama-server into the prism context
@@ -93,8 +119,31 @@ COPY --from=llamacpp-bin ./llama-server /opt/llama.cpp/build/bin/llama-server
 # (it then lacks the fork's low-precision quantization support).
 COPY --from=llamacpp_prism-bin ./llama-server /opt/llama.cpp/build/bin/llama-prism-server
 
+# The Vulkan build is a THIRD host llama.cpp tree (/opt/llama_vulkan.cpp,
+# GGML_VULKAN=1, everything else off) stamped as llama-vulkan-server. Its
+# only SONAME dep is libvulkan.so.1 (baked above); it enumerates devices at
+# runtime from the visible ICDs: RADV (mesa-vulkan-drivers, AMD card via
+# /dev/dri from the gpu-rocm overlay) and the toolkit-injected NVIDIA ICD
+# (gpu-nvidia overlay). Pin per-model with GGML_VK_VISIBLE_DEVICES in the
+# backend yaml; no model yaml points at it yet — it is stamped so one can.
+COPY --from=llamacpp-vulkan-bin ./llama-server /opt/llama.cpp/build/bin/llama-vulkan-server
+
 RUN chmod 0755 /opt/llama.cpp/build/bin/llama-server
 RUN chmod 0755 /opt/llama.cpp/build/bin/llama-prism-server
+RUN chmod 0755 /opt/llama.cpp/build/bin/llama-vulkan-server
+
+# Lucebox engine (managed backend for Inkling-2-Mini, backend/Inkling-2-Mini.yaml):
+# HIP-built server + its ggml .so tree stamped at the ABSOLUTE RPATH the
+# binary bakes (/opt/lucebox/server/build-hip/deps/llama.cpp/ggml/src{,
+# /ggml-hip}), plus the two share/ dirs it reads at runtime (status.html /
+# deepseek41 next to the binary; model_cards at /opt/lucebox/share, i.e.
+# <binary>/../../share). ROCm runtime comes from the closure above. Staged
+# by scripts/stamp-lucebox.sh (the 'lucebox-build' context). Non-lucebox
+# hosts stage an empty context — the COPYs resolve but the backend's files
+# are absent (deploy.sh require_x aborts before that matters).
+COPY --from=lucebox-build ./server/ /opt/lucebox/server/build-hip/
+COPY --from=lucebox-build ./source-share/ /opt/lucebox/share/
+RUN chmod 0755 /opt/lucebox/server/build-hip/luce_server
 
 # Radiance engine (managed backend for the qwen3.8-27b model): engine binary
 # + runtime plugin tree + front launcher, stamped at /opt/radiance.
@@ -116,7 +165,19 @@ COPY --from=radiance-src start.sh qwen.yaml /opt/radiance/
 RUN chmod 0755 /opt/radiance/start.sh
 
 COPY requirements.txt ./
-RUN pip install --no-cache-dir -r requirements.txt
+# Python deps: prefer uv (parallel downloads; plain pip was the long pole of
+# every rebuild on a slow PyPI link). uv itself is STAMPED from the host via
+# the 'uv-bin' context (scripts/deploy.sh stages it into build/uv/) — a host
+# without uv leaves the context empty and this falls back to pip. Both target
+# the venv at /opt/venv (first on PATH).
+COPY --from=uv-bin ./ /usr/local/bin/
+RUN if command -v uv >/dev/null 2>&1; then \
+        echo "==> installing python deps with uv"; \
+        VIRTUAL_ENV=/opt/venv uv pip install --no-cache -r requirements.txt; \
+    else \
+        echo "==> uv not stamped; installing python deps with pip"; \
+        pip install --no-cache-dir -r requirements.txt; \
+    fi
 
 # Entrypoint: sniffes deploy-time Strata pins off the mounted install when
 # present (docker-compose.hub.yml); a no-op passthrough otherwise. CMD is

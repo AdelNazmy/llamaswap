@@ -471,8 +471,9 @@ MODEL_ROOT=/opt/models ./scripts/download-models.sh flux-schnell flux-vae flux-c
 
 Requirements: Docker, a checkout of this repo, and the model weights volume
 (default `/opt/models`, override with `MODEL_ROOT`). For GPU inference stack
-the vendor overlay (`docker-compose.gpu-rocm.yml` on AMD/ROCm hosts,
-`docker-compose.gpu-nvidia.yml` + nvidia-container-toolkit on NVIDIA hosts);
+the vendor overlays (`docker-compose.gpu-rocm.yml` on AMD/ROCm hosts,
+`docker-compose.gpu-nvidia.yml` + nvidia-container-toolkit on NVIDIA hosts;
+a dual-vendor host stacks BOTH — see "GPU access (per-vendor overlay)");
 without one the image still runs, its GPU backends start CPU-only.
 Keys/settings come from the same `.env` surface as the local build
 (`LLAMASWAP_API_KEY`, `LLAMASWAP_PORT`, ...).
@@ -622,7 +623,7 @@ git clone https://github.com/PrismML-Eng/llama.cpp.git
 mv llama.cpp llama_prism.cpp
 cd llama_prism.cpp
 cmake -B build -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON
-cmake --build build --config Release -j 16
+cmake --build build --config Release -j $(($(nproc) * 7 / 10)) 
 ```
 
 For Normal GGUF Models
@@ -631,7 +632,7 @@ For Normal GGUF Models
 git clone https://github.com/ggml-org/llama.cpp
 cd llama.cpp
 cmake -B build -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON
-cmake --build build --config Release -j 16
+cmake --build build --config Release -j $(($(nproc) * 7 / 10)) 
 ```
 
 ### ROCm (AMD)
@@ -646,7 +647,7 @@ git clone https://github.com/PrismML-Eng/llama.cpp.git
 mv llama.cpp llama_prism.cpp
 cd llama_prism.cpp
 cmake -B build -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release -DGGML_HIPBLAS=ON
-cmake --build build --config Release -j 16
+cmake --build build --config Release -j $(($(nproc) * 7 / 10)) 
 ```
 
 For Normal GGUF Models
@@ -655,7 +656,7 @@ For Normal GGUF Models
 git clone https://github.com/ggml-org/llama.cpp
 cd llama.cpp
 cmake -B build -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release -DGGML_HIPBLAS=ON
-cmake --build build --config Release -j 16
+cmake --build build --config Release -j $(($(nproc) * 7 / 10)) 
 ```
 
 ### Embedding model tensores download amd GGUF convert
@@ -704,12 +705,12 @@ git submodule update --init --recursive
 # AUDIOCPP_MODELS to build the full model set instead.
 
 #For CDUA
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DENGINE_ENABLE_CUDA=ON \
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DENGINE_ENABLE_CUDA=ON -DBUILD_SHARED_LIBS=OFF \
     -DAUDIOCPP_MODEL_SET=custom -DAUDIOCPP_MODELS="outetts,qwen3_asr,qwen3_tts,supertonic,nemotron_asr"
 
 
 # For Rocm 
-cmake -B build -DGGML_HIP=1  -DCMAKE_BUILD_TYPE=Release   -DBUILD_SHARED_LIBS=OFF \
+cmake -S .  -B build -DGGML_HIP=1  -DCMAKE_BUILD_TYPE=Release  -DBUILD_SHARED_LIBS=OFF \
 -DAUDIOCPP_MODEL_SET=custom -DAUDIOCPP_MODELS="outetts,qwen3_asr,qwen3_tts,supertonic,nemotron_asr"
 # Cap at 70% of available cores so nvcc does not saturate the host
 # (28 threads -> -j19; 20 cores -> -j14).
@@ -1012,21 +1013,43 @@ as stopped in `/health`. Delete the image YAML to hide it from `/v1/models`.
 ### GPU access (per-vendor overlay)
 
 `docker-compose.yml` reserves no GPU by itself — the host-built binaries are
-compiled for exactly one vendor, so GPU exposure is a vendor-specific
-overlay (stacked with `-f`, like the audio/image overlays):
+compiled per vendor, so GPU exposure is a set of vendor-specific overlays
+(stacked with `-f`, like the audio/image overlays). A host can carry SEVERAL
+vendors at once, and every matching overlay is stacked:
 
 ```bash
-# NVIDIA host (needs nvidia-container-toolkit):
+# NVIDIA host (needs nvidia-container-toolkit — it injects the driver
+# userland + the NVIDIA Vulkan ICD at runtime, scoped by
+# NVIDIA_DRIVER_CAPABILITIES=compute,utility,graphics in the overlay):
+#   sudo apt-get install -y nvidia-container-toolkit
+#   sudo nvidia-ctk runtime configure --runtime=docker
+#   sudo systemctl restart docker
 docker compose -f docker-compose.yml -f docker-compose.gpu-nvidia.yml up -d
-# AMD/ROCm host (GPU device nodes + the host ROCm install the host-built
-# binaries link against; ROCM_ROOT moves the host side if ROCm lives
-# elsewhere):
+# AMD/ROCm host (/dev/kfd + /dev/dri only; the ROCm userland is BAKED into
+# the image from the host's install via scripts/stamp-rocm-closure.sh, so
+# the overlay must not mount the host's /opt/rocm):
 docker compose -f docker-compose.yml -f docker-compose.gpu-rocm.yml up -d
+# Dual-vendor host (this deployment: AMD R9700 + RTX 4070 Ti SUPER):
+docker compose -f docker-compose.yml -f docker-compose.gpu-nvidia.yml \
+               -f docker-compose.gpu-rocm.yml up -d
 ```
 
-`./scripts/deploy.sh` detects the vendor automatically (nvidia-smi /
-rocm-smi) and stacks the right overlay. Without one the stack still runs —
-the GPU backends just start CPU-only.
+The vendor runtimes sort the backends by themselves — no GPU pinning needed:
+
+- GGML_CUDA servers (`llama-server`, prism, audiocpp, whisper, sd-server)
+  see only the NVIDIA card; their CUDA runtime closure (libcudart/libcublas/
+  libcublasLt) is baked from the host toolkit via
+  `scripts/stamp-cuda-closure.sh` — re-stamp on CUDA upgrades.
+- HIP servers (radiance, lucebox/Inkling) see only the AMD card through the
+  baked ROCm closure.
+- The Vulkan build (`llama-vulkan-server`, stamped from
+  `/opt/llama_vulkan.cpp`) sees both: RADV (baked via mesa-vulkan-drivers)
+  on the AMD card, the toolkit-injected NVIDIA ICD on the GeForce. Pin
+  per-model with `GGML_VK_VISIBLE_DEVICES` in the backend yaml.
+
+`./scripts/deploy.sh` detects each vendor independently (nvidia-smi /
+rocm-smi / amd-smi) and stacks every matching overlay. Without any overlay
+the stack still runs — the GPU backends just start CPU-only.
 
 ### LlamaSwap Docker Installation
 
