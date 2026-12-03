@@ -497,8 +497,10 @@ warns when `HEAD` is not pushed, smoke-tests the built image itself
 (override with `LLAMASWAP_IMAGE` / `LLAMASWAP_TAG`; `--pull` re-pulls the
 base image first so an update builds on the newest published state). A
 genuine rebuild from scratch — new binaries or dependency changes — stays
-with `./scripts/deploy.sh --build-only` on a machine that has the `/opt`
-host builds, then `docker tag llamaswap:local adelnazmy2002/llamaswap:rocm_cuda && docker push adelnazmy2002/llamaswap:rocm_cuda`.
+with `./scripts/deploy.sh --build-only` (or a full `./scripts/deploy.sh`)
+on a machine that has the `/opt` host builds, then
+`./scripts/deploy.sh --publish` (same as
+`docker tag llamaswap:local adelnazmy2002/llamaswap:rocm_cuda && docker push adelnazmy2002/llamaswap:rocm_cuda`).
 
 ### Model weights on a new machine
 
