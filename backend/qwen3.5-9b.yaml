@@ -2,7 +2,7 @@
 name: qwen3.5-9b
 description: "Qwen3.5-9B Multimodal dense, Q8_0 quant, Image & Text chat"
 command:
-  binary: /opt/llama.cpp/build/bin/llama-server
+  binary: /opt/llama.cpp/build/bin/llama-vulkan-server
   args:
     - "--model"
     - "/opt/models/Qwen3.5-9B-The-Defiant-Fable-Uncnr-Heretic-NEO-MAX-MTP-Q4_K_M.gguf"
@@ -22,6 +22,11 @@ command:
     - "on"
     - "--image-min-tokens"
     - "1024"
+  env:
+    # Chat LLMs live on the R9700 (32 GB, ROCm side). The Vulkan build sees
+    # all three ICDs in-container: Vulkan0 = Intel iGPU, Vulkan1 = R9700
+    # (RADV), Vulkan2 = 4070 Ti — pin to the AMD card.
+    GGML_VK_VISIBLE_DEVICES: "1"
 
 # internal llama-server binding (enforced by the proxy; one model at a time)
 host: 127.0.0.1

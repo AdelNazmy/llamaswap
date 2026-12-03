@@ -28,7 +28,7 @@ command:
     port: "{port}"
     # audio.cpp backend: "rocm" (alias "hip") on this AMD build; use "cuda"
     # on an NVIDIA build (audiocpp_server --version lists enabled backends).
-    backend: rocm
+    backend: cuda
     device: 0
     threads: 1
     models:

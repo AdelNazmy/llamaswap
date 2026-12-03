@@ -46,9 +46,10 @@ command:
   config_json:
     host: "{host}"
     port: "{port}"
-    # audio.cpp backend: "rocm" (alias "hip") on this AMD build; use "cuda"
-    # on an NVIDIA build (audiocpp_server --version lists enabled backends).
-    backend: rocm
+    # audio.cpp backend must match the HOST build: this deployment's
+    # audiocpp_server is a CUDA build (GGML CUDA 13.5; --version lists the
+    # enabled backends), so "cuda". Use "rocm" (alias "hip") on an AMD build.
+    backend: cuda
     device: 0
     threads: 1
     models:

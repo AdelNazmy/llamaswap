@@ -635,6 +635,24 @@ cmake -B build -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON
 cmake --build build --config Release -j $(($(nproc) * 7 / 10)) 
 ```
 
+### Vulkan (vendor-agnostic fallback / second card)
+
+A third tree compiled with `GGML_VULKAN=ON` (`glslc` from shaderc needed)
+stamps into the image as `llama-vulkan-server` (build context
+`llamacpp-vulkan-bin: /opt/llama_vulkan.cpp/build/bin`). It sees every GPU
+the Vulkan loader exposes — in-container order: `vulkan0` = Intel iGPU,
+`vulkan1` = R9700 (RADV), `vulkan2` = GeForce — and is pinned per-model via
+`GGML_VK_VISIBLE_DEVICES` in the backend yaml (`qwen3.5-9b.yaml` pins `1`
+so it serves on the R9700). It supports the same flags as the CUDA build
+(`--spec-type draft-mtp`, `--reasoning-budget`, `--mmproj`, ...).
+
+```bash
+git clone https://github.com/ggml-org/llama.cpp llama_vulkan.cpp
+cd llama_vulkan.cpp
+cmake -B build -DBUILD_SHARED_LIBS=OFF -DCMAKE_BUILD_TYPE=Release -DGGML_VULKAN=ON
+cmake --build build --config Release -j $(($(nproc) * 7 / 10)) 
+```
+
 ### ROCm (AMD)
 
 Install [ROCm](https://rocm.docs.amd.com/) (`hipcc`) and your GPU driver,
@@ -720,8 +738,14 @@ cmake --build build --parallel $(($(nproc) * 7 / 10)) --target audiocpp_server
 > The `backend:` field in `command.config_json` of every audio.cpp YAML
 > must match the build: `rocm` (alias `hip`) for a ROCm build, `cuda` for a
 > CUDA build. `audiocpp_server --version` prints the enabled backends, and
-> a mismatch fails the launch with *"CUDA backend requested but it is not
-> registered in this build"*. The YAMLs in this tree are set to `rocm`.
+> a mismatch fails the launch with *"HIP/CUDA backend requested but it is
+> not registered in this build"*. **The YAMLs in this tree are set to
+> `cuda`** (this deployment's audiocpp_server is the CUDA build on the
+> 4070 Ti). `audiocpp_server` also NEEDs `libcufft.so.12` at load time —
+> `scripts/stamp-cuda-closure.sh` stages it into the image alongside
+> libcudart/libcublas. A rebuild or backend flip means re-running
+> `./scripts/deploy.sh` (restage + restamp) **and** `docker restart
+> llamaswap` (the registry parses the YAMLs at startup).
 >
 > The custom model set above only compiles the `outetts` + `qwen3_tts` + `qwen3_asr` + `supertonic` + `nemotron_asr`
 > loaders (small binary, fast build). To use the higher-quality families
@@ -894,10 +918,15 @@ git clone https://github.com/leejet/stable-diffusion.cpp .
 # "does not contain a CMakeLists.txt".
 git submodule update --init --recursive
 
-#CUDA build. The server example builds as `sd-server`; the web frontend is
-#optional (off below, which skips the pnpm toolchain).
+#CUDA + Vulkan dual build (this deployment). CUDA runs diffusion+VAE on
+#the 4070 Ti (`cuda0`); the Vulkan backend exposes the R9700 (`vulkan1`,
+#RADV) so the T5-XXL text encoder of flux-schnell runs there
+#(`--backend diffusion=cuda0,vae=cuda0,te=vulkan1`) instead of on the CPU.
+#The server needs libEGL + libxcb-glx at init on the NVIDIA ICD side —
+#both are installed in the image. The server example builds as `sd-server`;
+#the web frontend is optional (off below, which skips the pnpm toolchain).
 
-cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DSD_SERVER_BUILD_FRONTEND=OFF
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DGGML_CUDA=ON -DGGML_VULKAN=ON -DSD_SERVER_BUILD_FRONTEND=OFF
 
 #For ROCm
 cmake -S . -B build -DGGML_HIP=ON -DCMAKE_BUILD_TYPE=Release  -DBUILD_SHARED_LIBS=OFF  -DSD_SERVER_BUILD_FRONTEND=OFF
@@ -909,6 +938,15 @@ cmake --build build --config Release --target sd-server \
 # FLUX.1-schnell q8_0 GGUF + VAE + text encoders
 ./scripts/download-models.sh flux-schnell flux-vae flux-clip_l flux-t5xxl
 ```
+
+Backend assignment lives in the image YAMLs (`flux-schnell.yaml`,
+`qwen-image-2.1-uc.yaml`) as `--backend diffusion=cuda0,vae=cuda0,te=vulkan1`
+(FlUX; the T5 TE verified on the R9700) and
+`diffusion=cuda0,vae=cuda0,te=cpu` for qwen-image — its Qwen3-VL int8
+ConvRot TE **segfaults on the RADV/Vulkan path** (upstream limitation,
+re-try `te=vulkan1` after a stable-diffusion.cpp upgrade). Vulkan device
+order inside the container is stable: `vulkan0` = Intel iGPU, `vulkan1` =
+R9700, `vulkan2` = GeForce.
 
 > Note: if any model download failed it may reuire your login
 > The 401 Unauthorized error occurs because the FLUX.1-dev model is a gated repository on Hugging Face, requiring you to accept their terms and authenticate your download request.
@@ -1046,6 +1084,25 @@ The vendor runtimes sort the backends by themselves — no GPU pinning needed:
   `/opt/llama_vulkan.cpp`) sees both: RADV (baked via mesa-vulkan-drivers)
   on the AMD card, the toolkit-injected NVIDIA ICD on the GeForce. Pin
   per-model with `GGML_VK_VISIBLE_DEVICES` in the backend yaml.
+- The sd-server is a **dual CUDA+Vulkan build**, so one image request can
+  use both cards at once (FLUX: diffusion+VAE on `cuda0`, T5 text encoder
+  on `vulkan1` = the R9700 — see the stable-diffusion build section).
+
+Verified placement (every backend YAML live-tested Dec 2026):
+
+| role | model → engine → card |
+|---|---|
+| chat (llm) | `qwen3.5-9b` → Vulkan llama.cpp (`GGML_VK_VISIBLE_DEVICES=1`) → R9700 · `Inkling-2-Mini` → lucebox HIP → R9700 · `qwen3.8-27b-iq4r-v4` → radiance HIP → R9700 · `qwen3.8-flash-next-coder-iq1_m(-vision)` → strata HIP → R9700 |
+| embedding | `octen-embedding-0.6b` → llama.cpp CUDA → 4070 Ti (separate role, stays resident next to a big LLM — this is the built-in one-model-per-GPU pairing) |
+| music | `minimax-music3` → audio.cpp CUDA (`libcufft` in the closure) → 4070 Ti |
+| image | `flux-schnell` → sd.cpp CUDA+Vulkan: diffusion/VAE `cuda0` (4070 Ti), T5 TE `vulkan1` (R9700) · `qwen-image-2.1-uc` → same binary, TE stays `cpu` (ConvRot TE segfaults on RADV) |
+| tts | `outetts`, `qwen3-tts`, `supertonic-3(-stream)` → audio.cpp CUDA → 4070 Ti |
+| asr | `whisper-asr` (whisper.cpp CUDA), `qwen3-asr(-stream)`, `nemotron-asr(-stream)` (audio.cpp CUDA) → 4070 Ti |
+
+Two operational notes: backend YAML edits need `docker restart llamaswap`
+(the registry parses at startup), and the chat LLMs share one role —
+requesting one swaps the other, so the simultaneous two-GPU pairing is
+chat-on-R9700 + embedding-on-4070-Ti.
 
 `./scripts/deploy.sh` detects each vendor independently (nvidia-smi /
 rocm-smi / amd-smi) and stacks every matching overlay. Without any overlay

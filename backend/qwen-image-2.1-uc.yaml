@@ -51,11 +51,13 @@ command:
     # Random seed per generation (OpenAI images API has no seed field).
     - "--seed"
     - "-1"
-    # Diffusion model + VAE on the GPU; the Qwen3-VL-8B text encoder on
-    # CPU (~9 GB stays in RAM, text encoding runs once per prompt).
+    # Diffusion model + VAE on the 4070 Ti (CUDA); the Qwen3-VL-8B int8
+    # ConvRot text encoder stays on the CPU (~9 GB in RAM) — unlike FLUX's
+    # T5 (te=vulkan1 on the R9700), this safetensors TE segfaults on the
+    # RADV/Vulkan path (exit -11 mid-generation, sd.cpp upstream issue).
     - "--diffusion-fa"
     - "--backend"
-    - "diffusion=rocm,vae=rocm,te=rocm"
+    - "diffusion=cuda0,vae=cuda0,te=cpu"
     - "-v"
   env:
     CUDA_VISIBLE_DEVICES: "0"

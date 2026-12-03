@@ -37,8 +37,8 @@ mkdir -p "$DEST"
 
 # Flat runtime libs — cp -L dereferences the unversioned symlinks; cublas's
 # libcublasLt NEEDED resolves inside the same flat dir (ldconfig'd by the
-# Dockerfile).
-for so in libcudart.so.13 libcublas.so.13 libcublasLt.so.13; do
+# Dockerfile). cufft is audiocpp_server's FFT stage (music/AR pipelines).
+for so in libcudart.so.13 libcublas.so.13 libcublasLt.so.13 libcufft.so.12; do
     [ -e "$SRC/$so" ] || { echo "stamp-cuda-closure: missing $SRC/$so" >&2; exit 1; }
     cp -L "$SRC/$so" "$DEST/$so"
 done

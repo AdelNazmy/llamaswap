@@ -12,7 +12,7 @@
 # natively, so llamaswap is a near pass-through here.
 #
 # VRAM: Q8_0 needs ~12 GB for the diffusion model + a ~0.4 GB VAE. The
-# diffusion model and VAE run on the GPU (--backend diffusion=rocm,vae=rocm;
+# diffusion model and VAE run on the GPU (--backend diffusion=cuda,vae=cuda;
 # use cuda0 on an NVIDIA build)
 # while the text encoders stay on CPU (te=cpu, so ~10 GB of T5-XXL lives in
 # RAM), plus flash attention (--diffusion-fa) — this fits a 16 GB card once
@@ -60,14 +60,16 @@ command:
     - "1024"
     - "--height"
     - "1024"
-    # Diffusion model + VAE on the GPU; text encoders on CPU (T5-XXL is
-    # ~10 GB) so everything fits in 16 GB VRAM with flash attention.
+    # Diffusion model + VAE on the 4070 Ti (CUDA); T5-XXL text encoder
+    # (~10 GB) on the R9700 via Vulkan (vulkan1 = RADV GFX1201 in the
+    # container's ICD order: vulkan0 = Intel iGPU, vulkan2 = GeForce) so
+    # neither the CPU nor the 16 GB card has to hold it.
     - "--diffusion-fa"
     # Tile the VAE decode — the full 1024x1024 decode graph does not fit
     # next to the resident Q8_0 diffusion model on a 16 GB card.
     - "--vae-tiling"
     - "--backend"
-    - "diffusion=rocm,vae=rocm,te=cpu"
+    - "diffusion=cuda0,vae=cuda0,te=vulkan1"
     - "-v"
   env:
     CUDA_VISIBLE_DEVICES: "0"
