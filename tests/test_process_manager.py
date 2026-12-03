@@ -246,7 +246,7 @@ def test_radiance_registry_entry():
     # start.sh never forwards argv, so the appended host/port flags only
     # need to be harmless extras for it — and must match qwen.yaml's port.
     assert cfg.build_argv() == [
-        "/home/adnathan/radiance/start.sh",
+        "/opt/radiance/start.sh",
         "--host", "127.0.0.1",
         "--port", "8000",
     ]

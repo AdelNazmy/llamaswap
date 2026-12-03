@@ -54,6 +54,14 @@ are stopped to free the whole GPU (see Settings.unload_on_image); before
 any chat request the image server is stopped
 (Settings.unload_image_on_llm); and any TTS/ASR request stops the image
 server too (Settings.unload_image_on_audio).
+
+Every unload guard is GPU-affinity aware: a resident server is only
+stopped when its model declares a ``meta.gpu_group`` (backend/*.yaml)
+that intersects the incoming model's groups. Models without a group —
+or with an unresolvable resident config — conflict with everything (the
+old, GPU-blind behavior). On a multi-GPU box this lets a music or image
+load on one card proceed without evicting a chat LLM pinned to another
+(see _gpu_conflicts / _conflicting_unloads in this module).
 """
 
 import asyncio
@@ -491,6 +499,95 @@ async def reset(request: Request):
     return _health_snapshot(request)
 
 
+# ---------------------------------------------------------------------------
+# GPU-affinity VRAM guards
+# ---------------------------------------------------------------------------
+# The guards unload a resident server only when it shares a physical GPU
+# with the incoming model. Affinity comes from ``meta.gpu_group`` in
+# backend/*.yaml — arbitrary per-deployment labels (CUDA device 0 and
+# Vulkan device 2 may be the same card, so device indices are never
+# compared). A model with NO groups, or a resident whose config cannot be
+# resolved, counts as "unknown GPU" and conflicts with everything: the
+# old, GPU-blind behavior. Only explicitly disjoint tags ever coexist, so
+# the guards fail towards safety.
+
+def _gpu_conflicts(target: ModelConfig, resident: Optional[ModelConfig]) -> bool:
+    """True when ``resident`` shares a gpu_group with ``target``.
+
+    An unknown GPU on either side (no ``meta.gpu_group``, unresolvable
+    config) always conflicts, preserving the pre-GPU-aware behavior.
+    """
+    if resident is None:
+        return True
+    t, r = target.gpu_groups, resident.gpu_groups
+    if not t or not r:
+        return True
+    return bool(t & r)
+
+
+def _role_manager(request: Request, role: str):
+    """The manager owning ``role`` (chat/tts/asr/image/music only)."""
+    state = request.app.state
+    if role == "llm":
+        return state.manager
+    if role == "image":
+        return state.image_manager
+    if role == "music":
+        return state.music_manager
+    return state.audio_managers[role]
+
+
+def _resident_config(request: Request, role: str) -> Optional[ModelConfig]:
+    """Config of the model currently resident for ``role``, or None.
+
+    Chat resolves through the registry (ProcessManager tracks a name);
+    role managers expose their config directly. An unresolvable resident
+    name returns None — the callers treat that as a conflict.
+    """
+    mgr = _role_manager(request, role)
+    if role != "llm":
+        return mgr.current_config
+    name = mgr.current_name()
+    if not name:
+        return None
+    try:
+        return request.app.state.registry.get(name)
+    except UnknownModelError:
+        return None
+
+
+def _conflicting_unloads(
+    request: Request, target: ModelConfig, roles: list[str],
+) -> list:
+    """Unload coroutines for every resident server in ``roles`` whose GPU
+    conflicts with ``target``. Managers with nothing resident are skipped;
+    the embedding server is stopped via stop_for_resources() like the
+    pre-GPU guards did."""
+    coros = []
+    for role in roles:
+        if role == "embedding":
+            em: Optional[EmbeddingManager] = request.app.state.embedding_manager
+            if em is not None and em.is_running and _gpu_conflicts(target, em.config):
+                coros.append(em.stop_for_resources(reason=f"the {target.name} model"))
+            continue
+        mgr = _role_manager(request, role)
+        if role == "llm":
+            # ProcessManager has no is_running; an absent resident name
+            # means nothing to unload. An unresolvable name (registry
+            # reload race) returns None from _resident_config and
+            # conflicts, so it is still unloaded.
+            if not mgr.current_name():
+                continue
+            if _gpu_conflicts(target, _resident_config(request, role)):
+                coros.append(mgr.unload())
+            continue
+        if not mgr.is_running:
+            continue
+        if _gpu_conflicts(target, mgr.current_config):
+            coros.append(mgr.unload())
+    return coros
+
+
 async def _resolve_chat_model(
     request: Request, model: Optional[str], *, require_model: bool = True,
 ):
@@ -558,34 +655,41 @@ async def _resolve_chat_model(
     # Big-model request: stop TTS/ASR first to free VRAM (the embedding
     # server stays up). The big model then loads instead of being
     # downgraded by the audio_vram_guard below. Disable via
-    # LLAMASWAP_UNLOAD_AUDIO_ON_BIG_LLM=false.
+    # LLAMASWAP_UNLOAD_AUDIO_ON_BIG_LLM=false. GPU-aware: only servers
+    # sharing the requested LLM's gpu_group are stopped.
     if settings.unload_audio_on_big_llm and smallest is not None \
             and model != smallest:
         logger.info("big model '%s' requested; unloading TTS/ASR/music", model)
-        await asyncio.gather(*(
-            mgr.unload() for mgr in request.app.state.audio_managers.values()
-        ))
+        roles = ["tts", "asr"]
         if settings.unload_on_music:
-            await request.app.state.music_manager.unload()
+            roles.append("music")
+        await asyncio.gather(*_conflicting_unloads(request, cfg, roles))
     # Image generation is the heaviest workload: stop the image server
     # before any chat request so the LLM fits (disable via
-    # LLAMASWAP_UNLOAD_IMAGE_ON_LLM=false).
+    # LLAMASWAP_UNLOAD_IMAGE_ON_LLM=false). Only when it sits on the
+    # same GPU as the requested LLM.
     if settings.unload_image_on_llm:
-        await request.app.state.image_manager.unload()
+        await asyncio.gather(*_conflicting_unloads(request, cfg, ["image"]))
     # Music generation is heavy too (MiniMax Music 3 peaks around 10 GiB):
     # stop the music server before any chat request (disable via
-    # LLAMASWAP_UNLOAD_MUSIC_ON_LLM=false).
+    # LLAMASWAP_UNLOAD_MUSIC_ON_LLM=false). Only when it sits on the
+    # same GPU as the requested LLM.
     if settings.unload_music_on_llm:
-        await request.app.state.music_manager.unload()
+        await asyncio.gather(*_conflicting_unloads(request, cfg, ["music"]))
     # VRAM guard: while BOTH audio roles are loaded, only the smallest
     # chat LLM may be served (TTS + ASR + a big LLM may not fit on one
     # GPU). The requested model is transparently substituted and the swap
     # happens as usual; disable via LLAMASWAP_AUDIO_VRAM_GUARD=false.
+    # GPU-aware: audio on another gpu_group than the requested LLM does
+    # not trigger the downgrade.
     if settings.audio_vram_guard:
         tts_mgr = request.app.state.audio_managers["tts"]
         asr_mgr = request.app.state.audio_managers["asr"]
         if tts_mgr.is_running and asr_mgr.is_running:
-            if smallest is not None and smallest != model:
+            if smallest is not None and smallest != model and (
+                _gpu_conflicts(cfg, tts_mgr.current_config)
+                or _gpu_conflicts(cfg, asr_mgr.current_config)
+            ):
                 logger.warning(
                     "audio_vram_guard: tts+asr loaded; serving smallest "
                     "chat LLM '%s' instead of requested '%s'",
@@ -601,7 +705,10 @@ async def _resolve_chat_model(
     except ModelLoadError as exc:
         # The model may not fit in VRAM while the embedding server is
         # running: free its VRAM and give the LLM launch one retry.
-        if embedding_manager is not None and embedding_manager.is_running:
+        # GPU-aware: skipped when the embedding server sits on another
+        # gpu_group than the requested LLM (it cannot be the cause).
+        if (embedding_manager is not None and embedding_manager.is_running
+                and _gpu_conflicts(cfg, embedding_manager.config)):
             logger.info(
                 "model load failed for '%s'; stopping embedding server to "
                 "free resources and retrying", model,
@@ -1008,7 +1115,8 @@ async def _route_audio(
     # Inverse VRAM guard: while a "big" chat LLM (anything other than the
     # smallest by weights-file size) is loaded — or mid-load — refuse audio
     # so TTS/ASR cannot stack on top of a large model. Disable via
-    # LLAMASWAP_BLOCK_AUDIO_ON_BIG_LLM=false.
+    # LLAMASWAP_BLOCK_AUDIO_ON_BIG_LLM=false. GPU-aware: a big LLM on
+    # another gpu_group than the audio model does not block.
     if request.app.state.settings.block_audio_on_big_llm:
         smallest = registry.smallest_llm()
         chat_status = request.app.state.manager.status()
@@ -1016,24 +1124,30 @@ async def _route_audio(
         state = chat_status.get("state")
         if (smallest is not None and loaded is not None
                 and state in ("loading", "ready") and loaded != smallest):
-            status, payload = _error(
-                409,
-                f"audio {role} is blocked while big chat model '{loaded}' "
-                f"is loaded; unload it (or wait for idle unload) before "
-                f"using {role}",
-                "server_error",
-            )
-            return JSONResponse(status_code=status, content=payload)
+            try:
+                loaded_cfg = registry.get(loaded)
+            except UnknownModelError:
+                loaded_cfg = None
+            if _gpu_conflicts(cfg, loaded_cfg):
+                status, payload = _error(
+                    409,
+                    f"audio {role} is blocked while big chat model '{loaded}' "
+                    f"is loaded; unload it (or wait for idle unload) before "
+                    f"using {role}",
+                    "server_error",
+                )
+                return JSONResponse(status_code=status, content=payload)
     # VRAM guard for image/music: a TTS/ASR request stops the image and
     # music servers first so audio never stacks on top of a diffusion
     # model (FLUX etc. use most of the GPU; disable via
     # LLAMASWAP_UNLOAD_IMAGE_ON_AUDIO=false) or a music model (MiniMax
     # Music 3 peaks around 10 GiB; disable via
-    # LLAMASWAP_UNLOAD_MUSIC_ON_AUDIO=false).
+    # LLAMASWAP_UNLOAD_MUSIC_ON_AUDIO=false). GPU-aware: only when they
+    # share the audio model's gpu_group.
     if request.app.state.settings.unload_image_on_audio:
-        await request.app.state.image_manager.unload()
+        await asyncio.gather(*_conflicting_unloads(request, cfg, ["image"]))
     if request.app.state.settings.unload_music_on_audio:
-        await request.app.state.music_manager.unload()
+        await asyncio.gather(*_conflicting_unloads(request, cfg, ["music"]))
     try:
         cfg = await manager.ensure_model(model, registry)
     except RoleServerLoadError as exc:
@@ -1421,19 +1535,15 @@ async def _route_music(request: Request):
         return JSONResponse(status_code=status, content=payload)
 
     # VRAM guard: a music model wants most of the GPU, so stop the chat
-    # LLM, TTS/ASR, the embedding server, and the image server first.
-    # Disable via LLAMASWAP_UNLOAD_ON_MUSIC / LLAMASWAP_UNLOAD_IMAGE_ON_MUSIC
-    # =false.
+    # LLM, TTS/ASR, the embedding server, and the image server first —
+    # but only those sharing the music model's gpu_group (e.g. the chat
+    # LLM on the R9700 survives a music load on the 4070 Ti). Disable via
+    # LLAMASWAP_UNLOAD_ON_MUSIC / LLAMASWAP_UNLOAD_IMAGE_ON_MUSIC=false.
     if settings.unload_on_music:
-        await asyncio.gather(
-            request.app.state.manager.unload(),
-            *(mgr.unload() for mgr in request.app.state.audio_managers.values()),
-        )
+        roles = ["llm", "tts", "asr", "embedding"]
         if settings.unload_image_on_music:
-            await request.app.state.image_manager.unload()
-        embedding_manager = request.app.state.embedding_manager
-        if embedding_manager is not None and embedding_manager.is_running:
-            await embedding_manager.stop_for_resources(reason="the music model")
+            roles.append("image")
+        await asyncio.gather(*_conflicting_unloads(request, cfg, roles))
     try:
         cfg = await manager.ensure_model(model, registry)
     except RoleServerLoadError as exc:
@@ -1542,18 +1652,16 @@ async def _route_image(request: Request, path: str):
         return JSONResponse(status_code=status, content=payload)
 
     # VRAM guard: a diffusion model wants the whole GPU, so stop the chat
-    # LLM, TTS/ASR, and the embedding server first — FLUX gets the full
-    # card. Disable via LLAMASWAP_UNLOAD_ON_IMAGE=false.
+    # LLM, TTS/ASR, and the embedding server first — but only those
+    # sharing the image model's gpu_group (FLUX spans the 4070 Ti AND the
+    # R9700 via its vulkan1 text encoder, so it evicts both; a
+    # CUDA-only image model leaves the R9700 chat LLM alone). Disable via
+    # LLAMASWAP_UNLOAD_ON_IMAGE=false.
     if settings.unload_on_image:
-        await asyncio.gather(
-            request.app.state.manager.unload(),
-            *(mgr.unload() for mgr in request.app.state.audio_managers.values()),
-        )
-        embedding_manager = request.app.state.embedding_manager
-        if embedding_manager is not None and embedding_manager.is_running:
-            await embedding_manager.stop_for_resources(reason="the image model")
+        roles = ["llm", "tts", "asr", "embedding"]
         if settings.unload_on_music:
-            await request.app.state.music_manager.unload()
+            roles.append("music")
+        await asyncio.gather(*_conflicting_unloads(request, cfg, roles))
     try:
         cfg = await manager.ensure_model(model, registry)
     except RoleServerLoadError as exc:

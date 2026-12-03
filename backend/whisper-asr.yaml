@@ -33,6 +33,8 @@ command:
 host: 127.0.0.1
 port: 8105
 meta:
+  # VRAM guard affinity: runs on the 4070 Ti (WHISPER_ARG_DEVICE=0).
+  gpu_group: 4070ti
   family: whisper
   capabilities: [asr, translate]
   request_format: multipart

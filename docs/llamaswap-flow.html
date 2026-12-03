@@ -32,6 +32,9 @@
     Guard toggles: <code>LLAMASWAP_UNLOAD_AUDIO_ON_BIG_LLM</code> ·
     <code>LLAMASWAP_AUDIO_VRAM_GUARD</code> ·
     <code>LLAMASWAP_BLOCK_AUDIO_ON_BIG_LLM</code> — see README.
+    All guard unloads are GPU-affinity aware: only residents whose
+    <code>meta.gpu_group</code> intersects the incoming model's groups are
+    stopped (untagged = conflicts with everything).
   </footer>
 </div>
 <script>

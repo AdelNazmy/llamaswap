@@ -47,6 +47,8 @@ command:
 host: 127.0.0.1
 port: 8103
 meta:
+  # VRAM guard affinity: runs on the 4070 Ti (CUDA device 0).
+  gpu_group: 4070ti
   family: outetts
   capabilities: [tts, clone]
   request_format: json

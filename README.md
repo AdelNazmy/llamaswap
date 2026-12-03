@@ -104,6 +104,18 @@ evicts audio but is never evicted *by* audio — audio is simply refused
 the most persistent: it survives chat/audio swaps and only yields to the
 image or music servers (or a failed big-LLM load).
 
+**Every eviction above is GPU-affinity aware.** Each backend declares the
+physical card(s) it places VRAM on with `meta.gpu_group` in its YAML
+(`gpu_group: r9700`, `gpu_group: 4070ti`, or a list for backends that span
+cards — FLUX puts its text encoder on a second GPU via `te=vulkan1`). A
+guard only stops a resident whose groups intersect the incoming model's:
+music loading on the 4070 Ti leaves a chat LLM pinned to the R9700 alone.
+A backend with **no** `meta.gpu_group` counts as an unknown GPU and
+conflicts with everything — the old, GPU-blind behavior — so untagged
+deployments keep today's semantics and only explicitly disjoint tags ever
+coexist. Labels are free-form per-deployment names (never device indices:
+CUDA 0 and Vulkan 2 may be the same card).
+
 #### The five residents
 
 | Tenant    | Manager                   | Lifetime                                                                      |
@@ -124,6 +136,10 @@ reloads in ~2.5 min of disk thrash, so it stays resident for 4 h instead
 of being evicted on the 300 s default).
 
 #### Rules by request type
+
+Every "stop/unload" step below applies only to residents that share the
+incoming model's `meta.gpu_group` (see above) — cross-GPU residents are
+left running, and untagged residents are treated as same-GPU.
 
 **Chat** (`/v1/chat/completions`, `/v1/completions`) — in order:
 
@@ -193,6 +209,9 @@ never disturbs anything; if it was evicted it self-heals via
 | `unload_music_on_audio`   | `true` | audio request → evict music                                              |
 | `unload_image_on_music`   | `true` | music request → evict image                                              |
 
+All evictions are scoped to residents sharing the incoming model's
+`meta.gpu_group`; untagged models conflict with everything (see above).
+
 #### Embedding server — the special case
 
 The embedding server boots with the proxy and is **never** idle-unloaded. It
@@ -217,6 +236,13 @@ request (background relaunch).
 - **Music after chat:** the chat LLM, TTS/ASR, embedding, and image servers
   are all stopped; MiniMax Music 3 loads with the whole GPU and generates
   the song. The next chat/image/audio request unloads it again.
+- **Music after chat, two GPUs:** the chat LLM lives on the R9700
+  (`gpu_group: r9700`) while music targets the 4070 Ti
+  (`gpu_group: 4070ti`) — the chat LLM **stays resident** and only the
+  same-card tenants (TTS/ASR/image/embedding) are stopped for MiniMax
+  Music 3. A FLUX request still stops the chat LLM, because FLUX spans
+  both cards (`gpu_group: [4070ti, r9700]` for its `te=vulkan1` text
+  encoder).
 
 No OOM roulette, no hidden GPU-driver eviction: every resident backend is
 either supported by an explicit rule, evicted by an explicit rule, or

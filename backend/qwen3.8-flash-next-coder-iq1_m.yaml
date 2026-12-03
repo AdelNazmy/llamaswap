@@ -142,6 +142,9 @@ command:
 host: 127.0.0.1
 port: 8101
 meta:
+  # VRAM guard affinity: runs on the R9700 (HIP device 0; 30.6 GiB does
+  # not fit the 16 GiB 4070 Ti).
+  gpu_group: r9700
   context_length: 131072
   family: qwen
   capabilities: [chat]

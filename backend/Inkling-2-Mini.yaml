@@ -24,6 +24,8 @@ command:
 host: 127.0.0.1
 port: 8101
 meta:
+  # VRAM guard affinity: runs on the R9700 (--target-device hip:0).
+  gpu_group: r9700
   context_length: 262144
   family: inkling
   capabilities: [chat,vision]

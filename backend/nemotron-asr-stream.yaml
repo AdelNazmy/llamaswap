@@ -43,6 +43,8 @@ command:
 host: 127.0.0.1
 port: 8113
 meta:
+  # VRAM guard affinity: runs on the 4070 Ti (CUDA device 0).
+  gpu_group: 4070ti
   family: nemotron_asr
   capabilities: [asr, streaming]
   request_format: json_path

@@ -40,6 +40,8 @@ command:
 host: 127.0.0.1
 port: 8104
 meta:
+  # VRAM guard affinity: runs on the 4070 Ti (CUDA device 0).
+  gpu_group: 4070ti
   family: qwen3_asr
   capabilities: [asr]
   request_format: json_path

@@ -62,6 +62,17 @@ class ModelMeta(BaseModel):
     # launch, so chat/embed/audio/image can run concurrently on different
     # cards of a multi-GPU box.
     gpu: Optional[int] = None
+    # GPU-affinity group(s) for the VRAM guards (NOT a device pin — that is
+    # ``gpu`` above). A label, or list of labels, naming the physical
+    # GPU(s) this backend places VRAM on, e.g. "r9700" or
+    # [4070ti, r9700] for a backend that splits work across cards (an
+    # sd-server with te=vulkan1). The guards unload a resident server only
+    # when its groups intersect the incoming model's groups; a model with
+    # NO groups conflicts with everything (the old, GPU-blind behavior).
+    # Labels are arbitrary per-deployment strings — CUDA device 0 and
+    # Vulkan device 2 may be the same card, so cross-API device indices
+    # are deliberately not used; pick one name per physical card.
+    gpu_group: str | list[str] | None = None
     # Per-model idle-unload override for this model's role. None inherits the
     # role's configured window (see LLAMASWAP_IDLE_UNLOAD_SECONDS); 0 disables
     # idle unload for this model, so it stays resident until something else
@@ -124,6 +135,21 @@ class ModelConfig(BaseModel):
 
     def health_url(self) -> str:
         return f"http://{self.host}:{self.port}{self.meta.health_path}"
+
+    @property
+    def gpu_groups(self) -> frozenset[str]:
+        """Normalized GPU-affinity groups (empty set = unknown GPU).
+
+        An empty set conflicts with every group in the VRAM guards — the
+        old, GPU-blind unload behavior — so only explicitly disjoint
+        tags ever coexist (see ``_gpu_conflicts`` in app/main.py).
+        """
+        raw = self.meta.gpu_group
+        labels = [raw] if isinstance(raw, str) else list(raw or [])
+        return frozenset(
+            label.strip() for label in labels
+            if isinstance(label, str) and label.strip()
+        )
 
     def launch_env(self, base: dict[str, str]) -> dict[str, str]:
         """Environment for the backend subprocess.
@@ -483,5 +509,6 @@ class Registry:
             "capabilities": meta.capabilities,
             "vram_gb": meta.vram_gb,
             "gpu": meta.gpu,
+            "gpu_groups": sorted(cfg.gpu_groups),
             "idle_unload_seconds": meta.idle_unload_seconds,
         }

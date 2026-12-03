@@ -50,6 +50,8 @@ command:
 host: 127.0.0.1
 port: 8112
 meta:
+  # VRAM guard affinity: runs on the 4070 Ti (CUDA device 0).
+  gpu_group: 4070ti
   family: supertonic
   capabilities: [tts, streaming]
   request_format: json

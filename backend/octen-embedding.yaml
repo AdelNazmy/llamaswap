@@ -26,6 +26,8 @@ command:
 host: 127.0.0.1
 port: 8102
 meta:
+  # VRAM guard affinity: runs on the 4070 Ti (CUDA device 0).
+  gpu_group: 4070ti
   context_length: 8192
   family: octen
   capabilities: [embeddings]

@@ -30,18 +30,20 @@ class Settings(BaseSettings):
     # chat LLM (smallest weights file) may be served — TTS + ASR + a big
     # LLM may not fit on one GPU. The requested chat model is substituted
     # with the smallest one and the swap happens as usual; set false to
-    # disable.
+    # disable. GPU-aware: the downgrade fires only when the audio servers
+    # share the requested LLM's meta.gpu_group.
     audio_vram_guard: bool = True
     # Inverse guard: while a "big" chat LLM (any LLM other than the
     # smallest by weights-file size) is loaded, TTS/ASR requests are
     # rejected with 409 so audio cannot stack on top of a large model.
-    # Set false to allow audio alongside a big LLM.
+    # Set false to allow audio alongside a big LLM. GPU-aware: a big LLM
+    # on another meta.gpu_group than the audio model does not block.
     block_audio_on_big_llm: bool = True
     # When a "big" chat LLM (any LLM other than the smallest by
     # weights-file size) is requested, stop the running TTS/ASR servers
     # first to free VRAM (the embedding server stays up). Set false to
     # keep audio loaded instead — then audio_vram_guard may downgrade
-    # the request.
+    # the request. GPU-aware: only same-gpu_group servers are stopped.
     unload_audio_on_big_llm: bool = True
     # Image-generation VRAM guard. Diffusion models (e.g. FLUX) can use
     # most of the GPU, so by default:
@@ -49,6 +51,8 @@ class Settings(BaseSettings):
     #     and embedding servers first to free the whole GPU
     #   * before serving any chat request, stop the image server
     #   * before serving any TTS/ASR request, stop the image server
+    # GPU-aware: every unload hits only servers sharing the incoming
+    # model's meta.gpu_group (untagged = conflicts with everything).
     unload_on_image: bool = True
     unload_image_on_llm: bool = True
     unload_image_on_audio: bool = True
@@ -61,6 +65,8 @@ class Settings(BaseSettings):
     #   * before serving any TTS/ASR request, stop the music server
     #   * before serving any image request, stop the music server
     #     (and vice versa: an image request stops the music server too)
+    # GPU-aware: every unload hits only servers sharing the incoming
+    # model's meta.gpu_group (untagged = conflicts with everything).
     unload_on_music: bool = True
     unload_music_on_llm: bool = True
     unload_music_on_audio: bool = True

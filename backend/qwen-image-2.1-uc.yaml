@@ -66,6 +66,9 @@ host: 127.0.0.1
 # duplicate listen address only within one role).
 port: 8109
 meta:
+  # VRAM guard affinity: diffusion + VAE on the 4070 Ti (CUDA device 0);
+  # the Qwen3-VL text encoder runs on CPU.
+  gpu_group: 4070ti
   family: qwen_image
   capabilities: [image, text-to-image]
   request_format: json
