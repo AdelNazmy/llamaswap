@@ -56,6 +56,8 @@
 #   ./scripts/deploy.sh --no-strata           # skip the Strata engine
 #   ./scripts/deploy.sh --no-audio --no-image # base only
 #   ./scripts/deploy.sh --verify              # also smoke-test after start
+#   ./scripts/deploy.sh --publish             # deploy, then tag + push the
+#                                             # image (rocm_cuda tag)
 #
 # Env:
 #   LLAMASWAP_PORT        proxy port to health-check (default: 11434)
@@ -137,6 +139,11 @@ case "${LLAMASWAP_NO_DOWNLOAD:-0}" in
     1|true|yes|on) DO_DOWNLOAD=0 ;;
 esac
 VERIFY=0
+# --publish: after a successful deploy, tag llamaswap:local and push it to
+# Docker Hub (LLAMASWAP_IMAGE/LLAMASWAP_TAG, default
+# adelnazmy2002/llamaswap:rocm_cuda). Requires a clean work tree (the
+# published image must match a commit) and docker login.
+PUBLISH=0
 # Install/refresh llamaswap's provider + skills in the user's opencode
 # config (LLAMASWAP_INSTALL_OPENCODE=0 or --no-opencode disables).
 case "${LLAMASWAP_INSTALL_OPENCODE:-1}" in
@@ -168,6 +175,10 @@ Options:
   --no-download   skip the model-weights check/download (weights assumed
                   present under MODEL_ROOT)
   --verify        smoke-test /health and /v1/models after starting
+  --publish       after a successful deploy, tag + push the image to Docker
+                  Hub (LLAMASWAP_IMAGE/LLAMASWAP_TAG, default
+                  adelnazmy2002/llamaswap:rocm_cuda; refuses a dirty work
+                  tree, needs docker login)
   --no-opencode   skip installing the llamaswap provider + skills into the
                   default opencode config (~/.config/opencode)
   -h, --help      show this help
@@ -189,6 +200,7 @@ while [ $# -gt 0 ]; do
         --build-only) DO_UP=0 ;;
         --no-download) DO_DOWNLOAD=0 ;;
         --verify)     VERIFY=1 ;;
+        --publish)    PUBLISH=1 ;;
         --no-opencode) INSTALL_OPENCODE=0 ;;
         -h|--help)    usage 0 ;;
         *) echo "deploy: unknown option '$1' (try --help)" >&2; exit 2 ;;
@@ -389,6 +401,21 @@ if [ -z "$GPU_OVERLAYS" ]; then
     echo "deploy: warning: no GPU visible; GPU backends will run CPU-only" >&2
 else
     echo "==> GPU overlays:$GPU_OVERLAYS"
+    # The NVIDIA reservation silently fails at `up` without the toolkit
+    # ("could not select device driver nvidia"); warn here, where the fix
+    # is one copy-paste, instead of there.
+    case " $GPU_OVERLAYS " in
+        *" gpu-nvidia "*)
+            if ! command -v nvidia-ctk >/dev/null 2>&1; then
+                echo "deploy: warning: nvidia-container-toolkit not found;" >&2
+                echo "        the GPU-nvidia overlay needs it or 'up' fails." >&2
+                echo "        Install with:" >&2
+                echo "          sudo apt-get install -y nvidia-container-toolkit" >&2
+                echo "          sudo nvidia-ctk runtime configure --runtime=docker" >&2
+                echo "          sudo systemctl restart docker" >&2
+            fi
+            ;;
+    esac
 fi
 
 # --- ROCm runtime closure staging --------------------------------------------
@@ -662,4 +689,25 @@ for role in sorted(by):
     fi
     echo
     echo "verify OK"
+fi
+
+# --- optional publish ---------------------------------------------------------
+# --publish: tag llamaswap:local and push it to Docker Hub after a
+# successful deploy. Refuses a dirty work tree (the published image must be
+# reproducible from a commit) and needs docker login. Defaults to the
+# triple-stack rocm_cuda tag; LLAMASWAP_IMAGE / LLAMASWAP_TAG override
+# (same envs scripts/update-image.sh uses).
+if [ "$PUBLISH" = 1 ]; then
+    IMAGE_PUB="${LLAMASWAP_IMAGE:-adelnazmy2002/llamaswap}"
+    TAG_PUB="${LLAMASWAP_TAG:-rocm_cuda}"
+    if [ -n "$(git status --porcelain)" ]; then
+        echo "deploy: --publish refused: work tree is dirty; commit first" >&2
+        echo "       (the published image must be reproducible from a commit)" >&2
+        exit 1
+    fi
+    echo "==> publish: tag llamaswap:local -> $IMAGE_PUB:$TAG_PUB"
+    docker tag llamaswap:local "$IMAGE_PUB:$TAG_PUB"
+    echo "==> publish: push $IMAGE_PUB:$TAG_PUB"
+    docker push "$IMAGE_PUB:$TAG_PUB"
+    echo "==> published $IMAGE_PUB:$TAG_PUB"
 fi
