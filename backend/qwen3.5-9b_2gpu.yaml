@@ -1,0 +1,73 @@
+# Text chat model: qwen3.5-9b — hosted across BOTH dedicated GPUs (R9700 + 4070 Ti)
+#
+# Standalone twin of qwen3.5-9b.yaml (which pins a single card), hosted across
+# BOTH dedicated GPUs. It is an ordinary llamaswap backend: a request for this
+# model id makes the process manager launch the `command` below (a cross-vendor
+# split), exactly like any other swappable chat LLM:
+#
+#     curl http://localhost:11434/v1/completions \
+#          -d '{"model":"qwen3.5-9b-2gpu","prompt":"hi"}'
+#
+# Cross-vendor layer split: the Vulkan loader sees Vulkan0 = Intel iGPU,
+# Vulkan1 = R9700 (RADV), Vulkan2 = 4070 Ti. GGML_VK_VISIBLE_DEVICES=1,2
+# renumbers the two dGPUs to Vulkan0/Vulkan1 for this process, --device
+# targets both, and --tensor-split splits whole layers across them. The KV
+# cache lives on the 4070 Ti (--main-gpu 1).
+#
+# Like every chat LLM here it is swapped in on request: the process manager
+# unloads the current LLM and launches this one, so once resident it owns the
+# full VRAM of both cards. --tensor-split 0.5,0.5 balances the layers across
+# them; the R9700 + 4070 Ti are cross-vendor, so layer-boundary activations
+# cross through system RAM. Tune the split to taste.
+name: qwen3.5-9b-2gpu
+description: "Qwen3.5-9B Multimodal, Q4_K_M, hosted on R9700 + 4070 Ti (2-GPU Vulkan)"
+command:
+  binary: /opt/llama.cpp/build/bin/llama-vulkan-server
+  args:
+    - "--model"
+    - "/opt/models/Qwen3.5-9B-The-Defiant-Fable-Uncnr-Heretic-NEO-MAX-MTP-Q4_K_M.gguf"
+    - "--mmproj"
+    - "/opt/models/qwen3.5-mmproj.gguf"
+    # 2-GPU offload: both dGPUs, whole layers split across them, KV cache on
+    # the 4070 Ti (dev 1 in the -dev list). Once swapped in this owns both
+    # cards, so 0.5,0.5 uses them evenly; tune the ratio to taste.
+    - "--device"
+    - "Vulkan0,Vulkan1"
+    - "--split-mode"
+    - "layer"
+    - "--main-gpu"
+    - "1"
+    - "--tensor-split"
+    - "0.5,0.5"
+    - "--spec-type"
+    - "draft-mtp"
+    - "--spec-draft-n-max"
+    - "3"
+    - "-ngl"
+    - "999"
+    - "-c"
+    - "32000"
+    - "--reasoning-budget"
+    - "1024"
+    - "--reasoning"
+    - "on"
+    - "--image-min-tokens"
+    - "1024"
+  env:
+    # Both dedicated cards: Vulkan1 = R9700 (RADV), Vulkan2 = 4070 Ti (NVIDIA).
+    # The iGPU (Vulkan0) keeps the display; selecting 1,2 renumbers those two
+    # to Vulkan0/Vulkan1 for this process, which --device above then targets.
+    GGML_VK_VISIBLE_DEVICES: "1,2"
+
+# internal llama-server binding (enforced by the proxy; one model at a time,
+# the same swap port as the single-GPU qwen3.5-9b)
+host: 127.0.0.1
+port: 8101
+meta:
+  # Spans both dedicated cards via the cross-vendor layer split above. A list
+  # names the physical GPUs this backend places VRAM on; the VRAM guards only
+  # unload a resident server when its groups intersect the incoming model's.
+  gpu_group: [r9700, 4070ti]
+  context_length: 32000
+  family: qwen
+  capabilities: [chat,vision]
