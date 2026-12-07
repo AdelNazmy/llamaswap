@@ -76,8 +76,8 @@ command:
     # table stays a demand-paged disk mapping instead of a VRAM/CPU copy.
     - "--load-mode"
     - "mmap"
-    - "-ot"
-    - "per_layer_token_embd=CPU"
+    # - "-ot"
+    # - "per_layer_token_embd=CPU"
     # Generation defaults (Qwen4 recommended sampling).
     - "--temp"
     - "1.0"
