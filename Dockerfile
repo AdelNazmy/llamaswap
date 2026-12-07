@@ -161,7 +161,7 @@ RUN chmod 0755 /opt/lucebox/server/build-hip/luce_server
 # at 8000.
 COPY --from=radiance-bin bin/radiance /opt/radiance/bin/
 COPY --from=radiance-bin share/radiance /opt/radiance/share/radiance
-COPY --from=radiance-src start.sh qwen.yaml /opt/radiance/
+COPY --from=radiance-src *.sh *.yaml /opt/radiance/
 RUN chmod 0755 /opt/radiance/start.sh
 
 COPY requirements.txt ./

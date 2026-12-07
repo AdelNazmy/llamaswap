@@ -281,13 +281,7 @@ if [ ! -d /opt/radiance/share/radiance ]; then
     echo "deploy: missing radiance plugin tree: /opt/radiance/share/radiance" >&2
     MISSING=1
 fi
-for f in start.sh qwen.yaml; do
-    if [ ! -f "/opt/radiance/$f" ]; then
-        echo "deploy: missing radiance source file: /opt/radiance/$f" >&2
-        MISSING=1
-    fi
-done
-for f in start_inkling.sh inkling.yaml; do
+for f in $(ls *.sh *.yaml); do
     if [ ! -f "/opt/radiance/$f" ]; then
         echo "deploy: missing radiance source file: /opt/radiance/$f" >&2
         MISSING=1
