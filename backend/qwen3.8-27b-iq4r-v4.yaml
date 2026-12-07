@@ -35,7 +35,7 @@ meta:
   gpu_group: r9700
   context_length: 262144
   family: qwen
-  capabilities: [chat]
+  capabilities: [chat,vision]
   health_path: /v1/health
   ready_path: /admin/fleet
   vram_gb: 30.5
