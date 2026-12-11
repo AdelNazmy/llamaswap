@@ -72,7 +72,7 @@ command:
       # Same reserve as the standalone profile: keeps room for the desktop
       # on this card (without it ~1.3 GiB is left with the pack resident).
       - "--vram-reserve-mib"
-      - "700"
+      - "96"
     # The picture reader. "model" is the text gguf (vocab-only read).
     # gpu: true → the HIP reader; cpu_exe is the fallback copy strata
     # starts when it decides the reader does not fit. On this 32 GB card
@@ -82,7 +82,7 @@ command:
       cpu_exe: ${STRATA_PREFIX}/.local/share/strata/components/engine/${STRATA_ENGINE_DIR}/strata-vision
       mmproj: /opt/models/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M/models/mmproj-Qwen3.8-Flash-Next-BF16.gguf
       model: /opt/models/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M/models/coder-IQ1_M/Qwen3.8-Flash-Next-GSQ-RCO-IQ1_M-00001-of-00002.gguf
-      gpu: true
+      gpu: false
       max_tokens: 1024
     log: "{config_path}.engine.log"
     cwd: ${STRATA_PREFIX}/.local/share/strata/terminal/${STRATA_TERMINAL_VERSION}
@@ -131,5 +131,5 @@ meta:
   # card (~30.6 GiB). Declared because the shards (29.6 GB + 28.8 GB; the
   # PLE table never enters VRAM) would make any file-size estimate
   # meaningless — and would wrongly disable the audio/image VRAM guards.
-  vram_gb: 30.6
+  vram_gb: 31
   idle_unload_seconds: 14400
