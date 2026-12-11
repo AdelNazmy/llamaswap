@@ -64,6 +64,12 @@ services:
     # Published under the rocm_cuda tag — the triple-stack build (ROCm +
     # CUDA + Vulkan) for the dual-GPU deployment.
     image: adelnazmy2002/llamaswap:rocm_cuda
+    security_opt:
+      - seccomp=unconfined
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
     # Use the checkout's entrypoint (the published image may predate it);
     # it sniffs the Strata version pins off the mounted install. Compose
     # clears the image CMD when an entrypoint is set, so repeat it here.

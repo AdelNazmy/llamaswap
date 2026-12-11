@@ -61,6 +61,12 @@ services:
         # empty context on hosts without uv -> the Dockerfile falls back to
         # pip.
         uv-bin: ./build/uv
+    security_opt:
+      - seccomp=unconfined
+    ulimits:
+      memlock:
+        soft: -1
+        hard: -1
     init: true
     container_name: llamaswap
     restart: unless-stopped

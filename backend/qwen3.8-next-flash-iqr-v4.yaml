@@ -22,10 +22,10 @@
 #   * Stop contract: SIGTERM drains in-flight work; llamaswap escalates to
 #     SIGKILL after the stop timeout. idle_unload_seconds: 0 keeps the
 #     fleet resident (its reload costs minutes, not seconds).
-name: qwen4-35b-a3b-iq8r
-description: "Qwen4 35B A3B IQ8R, Radiance, text chat 262k"
+name: qwen3.8-next-flash-iqr-v4
+description: "Qwen3.8 Flash Next, Radiance, text and vision chat 262k"
 command:
-  binary: /opt/radiance/start_qwen4moe.sh
+  binary: /opt/radiance/start_qwen3flashnext.sh
   args: []
 host: 127.0.0.1
 port: 8000
@@ -39,4 +39,4 @@ meta:
   health_path: /v1/health
   ready_path: /admin/fleet
   vram_gb: 30.5
-  idle_unload_seconds: 0
+  idle_unload_seconds: 0  

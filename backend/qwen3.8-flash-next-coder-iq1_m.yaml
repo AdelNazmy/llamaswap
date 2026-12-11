@@ -22,7 +22,7 @@
 # Same role (llm) and same port as the text-only variant: swapping between
 # them is an ordinary model swap. On this 32 GB card the reader runs on
 # the GPU (see the vision section below).
-name: qwen3.8-flash-next-coder-iq1_m-vision
+name: qwen3.8-flash-next-coder-iq1_m
 description: "Qwen3.8 Flash Next coder, 176.9B MoE 50% expert-pruned (GSQ-RCO), Strata IQ1_M pack (MTP, 128k ctx) — chat + picture reading"
 command:
   # The `strata` launcher is a /bin/sh script that resolves its own install
@@ -55,13 +55,12 @@ command:
       - "auto"
       - "--spec"
       - "4"
-      # Match the standalone launcher run ($HOME/.local/state/strata/launch/
-      # iq1_m-256k.json): --pool-workers 13. See the text-pack yaml for the
-      # rest of the rationale.
+      - "--spec-min-p"
+      - "0.5"
       - "--pool-workers"
       - "13"
       - "--max-context"
-      - "131072"
+      - "262144"
       - "--kv"
       - "int8"
       - "--kv-resident"
@@ -125,7 +124,7 @@ meta:
   # VRAM guard affinity: runs on the R9700 (HIP device 0; 30.6 GiB does
   # not fit the 16 GiB 4070 Ti).
   gpu_group: r9700
-  context_length: 153750
+  context_length: 262144
   family: qwen
   capabilities: [chat, vision]
   # Measured with the pack + expert cache resident on this box's 31.9 GiB
