@@ -63,7 +63,10 @@ command:
     - "--audio-encoder"
     - "wav2vec2-large-xlsr-53-english"
     # Per-generation budget (seconds). Must stay BELOW the video route's
-    # proxy timeout (app/main.py _VIDEO_UPSTREAM_TIMEOUT = 3900).
+    # proxy timeout (app/main.py _VIDEO_UPSTREAM_TIMEOUT = 7200). 3000 s
+    # covers the CUDA draft lane comfortably (measured 43.9 s/step at
+    # 480p with streamed Q4 weights → ~15 min for a 5 s take); the R9700
+    # 720p lane (200 s/step → ~67 min) overrides this in its own yaml.
     - "--timeout"
     - "3000"
   env:

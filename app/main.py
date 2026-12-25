@@ -1665,11 +1665,13 @@ async def audio_music(request: Request):
 
 
 # Video generation runs for minutes (20 steps of a 14B model); the 600 s
-# UPSTREAM_TIMEOUT default would cut a slow take off mid-flight. The
-# wrapper's own per-generation budget (--timeout, default 3000 s) stays
-# below this so a backend timeout reports as a clean 504 instead of a
-# proxy-side 502.
-_VIDEO_UPSTREAM_TIMEOUT = 3900.0
+# UPSTREAM_TIMEOUT default would cut a slow take off mid-flight. Measured
+# per-step costs set the floor: 43.9 s/step (480p, Q4 streamed on a 16 GB
+# CUDA card) ≈ 15 min/take, and 200 s/step (720p, Q5 resident on the
+# R9700 over ROCm) ≈ 67 min/take — the wrapper's own per-generation
+# budget (--timeout, yaml-controlled) stays below this so a backend
+# timeout reports as a clean 504 instead of a proxy-side 502.
+_VIDEO_UPSTREAM_TIMEOUT = 7200.0
 
 
 async def _route_video(request: Request):

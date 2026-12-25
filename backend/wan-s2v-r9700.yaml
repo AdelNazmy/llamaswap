@@ -53,8 +53,12 @@ command:
     - "Wan2.1-common/wan_2.1_vae.safetensors"
     - "--audio-encoder"
     - "wav2vec2-large-xlsr-53-english"
+    # Per-generation budget (seconds). 720p takes over ROCm measure
+    # ~200 s/step (20 steps ≈ 67 min + load/decode overhead), so this
+    # must stay well above that — but BELOW the video route's proxy
+    # timeout (app/main.py _VIDEO_UPSTREAM_TIMEOUT = 7200).
     - "--timeout"
-    - "3000"
+    - "7000"
   env:
     # ROCm device pin (the R9700 is the only AMD card in this container's
     # view when the gpu-rocm devices are attached).
