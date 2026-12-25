@@ -54,10 +54,15 @@ FROM llamaswap:local
 # spandrel are pure; comfy-angle is py3-none-manylinux).
 ARG TORCH_INDEX_URL=""
 ARG TORCH_SPEC="torch==2.16.0 torchvision==0.29.1"
+# pip flags: the wheels are 0.5–6.2 GB single-connection downloads that
+# regularly stall mid-transfer behind container NAT — --resume-retries
+# (pip >= 25.1) resumes a dead download instead of restarting the layer.
 RUN if [ -n "$TORCH_INDEX_URL" ]; then \
-        pip install --no-cache-dir --index-url "$TORCH_INDEX_URL" $TORCH_SPEC; \
+        pip install --no-cache-dir --retries 15 --timeout 120 \
+            --resume-retries 10 --index-url "$TORCH_INDEX_URL" $TORCH_SPEC; \
     else \
-        pip install --no-cache-dir $TORCH_SPEC; \
+        pip install --no-cache-dir --retries 15 --timeout 120 \
+            --resume-retries 10 $TORCH_SPEC; \
     fi
 
 # git for the pinned clones below (not in the base image).
@@ -84,7 +89,7 @@ RUN git clone --depth 1 --branch v0.50.0 \
     && cd /opt/ComfyUI/custom_nodes/ComfyUI-GGUF \
     && git checkout 6ea2651e7df66d7585f6ffee804b20e92fb38b8a
 
-RUN pip install --no-cache-dir \
+RUN pip install --no-cache-dir --retries 15 --timeout 120 --resume-retries 10 \
         -r /opt/ComfyUI/requirements.txt \
         -r /opt/ComfyUI/custom_nodes/ComfyUI-GGUF/requirements.txt
 
