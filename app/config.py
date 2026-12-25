@@ -71,6 +71,23 @@ class Settings(BaseSettings):
     unload_music_on_llm: bool = True
     unload_music_on_audio: bool = True
     unload_image_on_music: bool = True
+    # Video-generation VRAM guard. Wan2.2-S2V-14B (GGUF via ComfyUI, peak
+    # ~14 GiB with streaming weights) needs most of the GPU, so by
+    # default:
+    #   * before loading the video server, stop the chat LLM, TTS/ASR,
+    #     and embedding servers first to free the whole GPU
+    #   * before serving any chat request, stop the video server
+    #   * before serving any TTS/ASR request, stop the video server
+    #   * before serving any image or music request, stop the video server
+    #     (and vice versa: an image/music load evicts the video server too,
+    #     gated by LLAMASWAP_UNLOAD_ON_VIDEO — the same cross-role gating
+    #     the image route uses for music)
+    # GPU-aware: every unload hits only servers sharing the incoming
+    # model's meta.gpu_group (untagged = conflicts with everything).
+    unload_on_video: bool = True
+    unload_video_on_llm: bool = True
+    unload_video_on_audio: bool = True
+    unload_image_on_video: bool = True
     # The embedding server (role: embedding, e.g. octen-embedding) is
     # launched automatically at boot and kept running for the lifetime of
     # the proxy (only stopped to free VRAM for an LLM or the image server).
@@ -95,10 +112,15 @@ class Settings(BaseSettings):
     idle_unload_audio_seconds: Optional[float] = None
     idle_unload_image_seconds: Optional[float] = None
     idle_unload_music_seconds: Optional[float] = None
+    # A video reload means a ComfyUI boot + re-reading a ~13 GiB GGUF off
+    # disk — minutes, not seconds. docker-compose.video.yml defaults this
+    # to 14400 for the standalone video container.
+    idle_unload_video_seconds: Optional[float] = None
 
     @field_validator(
         "idle_unload_audio_seconds", "idle_unload_image_seconds",
-        "idle_unload_music_seconds", mode="before",
+        "idle_unload_music_seconds", "idle_unload_video_seconds",
+        mode="before",
     )
     @classmethod
     def _empty_string_to_none(cls, value):

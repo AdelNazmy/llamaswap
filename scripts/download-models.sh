@@ -39,6 +39,23 @@
 #   music3-vocoder  MiniMax Music 3 vocoder
 #            (all from hf.co/audio-cpp/MiniMax-Music3-GGUF, used by
 #            backend/minimax-music3.yaml)
+#   s2v-q4      Wan2.2-S2V-14B Q4_K_M GGUF (~10 GB, ComfyUI + GGUF node,
+#            used by backend/wan-s2v.yaml — video role, /v1/video/generations)
+#   s2v-q5      Wan2.2-S2V-14B Q5_K_M GGUF (~11.7 GB, same model, higher
+#            quality; point wan-s2v*.yaml's --unet-gguf at it instead)
+#   s2v-umt5    umt5-xxl encoder Q5_K_M GGUF (~6.3 GB, text encoder for
+#            Wan2.2-S2V — required alongside s2v-q4/s2v-q5)
+#   s2v-vae     Wan 2.1 VAE safetensors (~250 MB, shared Wan aux)
+#   s2v-wav2vec2  wav2vec2-large-xlsr-53-english model.safetensors (~1.2 GB,
+#            audio encoder; backend/wan_s2v_server.py converts it to the
+#            ComfyUI audio_encoders format at boot — only the
+#            model.safetensors file is read, no HF config jsons needed)
+#   s2v-workflow   QuantStack reference workflow json (small; the graph the
+#            wrapper reproduces — keep for documentation, not required)
+#            (Wan2.2-S2V weights from hf.co/QuantStack/Wan2.2-S2V-14B-GGUF,
+#            hf.co/city96/umt5-xxl-encoder-gguf, hf.co/Comfy-Org and
+#            hf.co/Wan-AI — NOT in the default set: they are 15+ GB and the
+#            video role is opt-in via docker-compose.video.yml)
 #
 # Env:
 #   MODEL_ROOT  model directory (default: /opt/models)
@@ -82,6 +99,12 @@ music3-depth|https://huggingface.co/audio-cpp/MiniMax-Music3-GGUF/resolve/main/r
 music3-cond|https://huggingface.co/audio-cpp/MiniMax-Music3-GGUF/resolve/main/condition_encoder.gguf|MiniMax-Music3-GGUF/condition_encoder.gguf
 music3-tr|https://huggingface.co/audio-cpp/MiniMax-Music3-GGUF/resolve/main/transformer_q4_0.gguf|MiniMax-Music3-GGUF/transformer_q4_0.gguf
 music3-vocoder|https://huggingface.co/audio-cpp/MiniMax-Music3-GGUF/resolve/main/vocoder.gguf|MiniMax-Music3-GGUF/vocoder.gguf
+s2v-q4|https://huggingface.co/QuantStack/Wan2.2-S2V-14B-GGUF/resolve/main/Wan2.2-S2V-14B-Q4_K_M.gguf|Wan2.2-S2V-14B-GGUF/Wan2.2-S2V-14B-Q4_K_M.gguf
+s2v-q5|https://huggingface.co/QuantStack/Wan2.2-S2V-14B-GGUF/resolve/main/Wan2.2-S2V-14B-Q5_K_M.gguf|Wan2.2-S2V-14B-GGUF/Wan2.2-S2V-14B-Q5_K_M.gguf
+s2v-umt5|https://huggingface.co/city96/umt5-xxl-encoder-gguf/resolve/main/umt5-xxl-encoder-Q5_K_M.gguf|umt5-xxl-encoder-gguf/umt5-xxl-encoder-Q5_K_M.gguf
+s2v-vae|https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/main/split_files/vae/wan_2.1_vae.safetensors|Wan2.1-common/wan_2.1_vae.safetensors
+s2v-wav2vec2|https://huggingface.co/Wan-AI/Wan2.2-S2V-14B/resolve/main/wav2vec2-large-xlsr-53-english/model.safetensors|wav2vec2-large-xlsr-53-english/model.safetensors
+s2v-workflow|https://huggingface.co/QuantStack/Wan2.2-S2V-14B-GGUF/resolve/main/workflow/QuantStack%20-%20Wan2.2%20S2V%20%28GGUF%29.json|Wan2.2-S2V-14B-GGUF/workflow/QuantStack - Wan2.2 S2V (GGUF).json
 '
 
 resolve() { # name -> url|relpath
@@ -154,7 +177,7 @@ main() {
     for name in "$@"; do
         spec=$(resolve "$name")
         if [ -z "$spec" ]; then
-            echo "  [error] unknown bundle '$name' (known: tts tts-qwen3 asr whisper whisper-multi nemotron_asr supertonic_3 flux-schnell flux-vae flux-clip_l flux-t5xxl qwen-image-2.1-uc qwen-image-2.1-te qwen-image-2.1-vae music3-config music3-cfg-lm music3-cfg-depth music3-cfg-cond music3-cfg-tr music3-cfg-voc music3-tok music3-tok-cfg music3-lm music3-depth music3-cond music3-tr music3-vocoder)" >&2
+            echo "  [error] unknown bundle '$name' (known: tts tts-qwen3 asr whisper whisper-multi nemotron_asr supertonic_3 flux-schnell flux-vae flux-clip_l flux-t5xxl qwen-image-2.1-uc qwen-image-2.1-te qwen-image-2.1-vae music3-config music3-cfg-lm music3-cfg-depth music3-cfg-cond music3-cfg-tr music3-cfg-voc music3-tok music3-tok-cfg music3-lm music3-depth music3-cond music3-tr music3-vocoder s2v-q4 s2v-q5 s2v-umt5 s2v-vae s2v-wav2vec2 s2v-workflow)" >&2
             rc=1
             continue
         fi

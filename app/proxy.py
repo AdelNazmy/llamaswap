@@ -509,14 +509,18 @@ def _error_bytes(status: int, body: bytes) -> bytes:
 async def proxy_json(
     port: int, host: str, path: str, body: Any,
     request_model: str, headers: dict[str, str],
+    timeout: float = UPSTREAM_TIMEOUT,
 ) -> tuple[int, Any]:
-    """Non-streaming proxy; returns (status_code, parsed_json_or_error_body)."""
+    """Non-streaming proxy; returns (status_code, parsed_json_or_error_body).
+
+    ``timeout`` overrides the read timeout for slow backends (video
+    generation runs for minutes; the 600 s default suits chat/audio)."""
     url = f"http://{host}:{port}{path}"
     fwd_headers = {k: v for k, v in headers.items()
                    if k.lower() not in ("host", "content-length", "accept-encoding")}
     try:
         async with httpx.AsyncClient(
-            timeout=httpx.Timeout(UPSTREAM_TIMEOUT, connect=10.0)
+            timeout=httpx.Timeout(timeout, connect=10.0)
         ) as client:
             for attempt in range(_TRIM_ATTEMPTS):
                 resp = await client.post(url, content=body, headers=fwd_headers)

@@ -90,7 +90,7 @@ class ModelMeta(BaseModel):
         return v
 
 
-ROLES = {"llm", "embedding", "tts", "asr", "image", "music"}
+ROLES = {"llm", "embedding", "tts", "asr", "image", "music", "video"}
 # Request dialects the proxy knows how to translate to/from.
 REQUEST_FORMATS = {"json", "multipart", "json_path"}
 
@@ -105,6 +105,7 @@ class ModelConfig(BaseModel):
       "asr"       — on-demand ASR server (RoleServerManager)
       "image"     — on-demand image-generation server (RoleServerManager)
       "music"     — on-demand music-generation server (RoleServerManager)
+      "video"     — on-demand video-generation server (RoleServerManager)
     """
 
     name: str

@@ -1,0 +1,74 @@
+# Video-generation model: Wan2.2-S2V-14B (Q4_K_M GGUF) served by ComfyUI +
+# ComfyUI-GGUF through backend/wan_s2v_server.py — audio-driven lip-sync
+# video (a first frame + speech/song audio in, a 16 fps mp4 out).
+#
+# NOT an OpenAI surface: video lives on /v1/video/generations, a JSON
+# dialect llamaswap translates to the wrapper's generic POST /v1/tasks/run
+# (the same task shape audio.cpp uses — see _route_video in app/main.py).
+#
+# The wrapper manages a ComfyUI subprocess (pinned v0.50.0 + ComfyUI-GGUF):
+# it converts the bundled HF wav2vec2 audio encoder into ComfyUI's
+# audio_encoders layout at boot, writes extra_model_paths.yaml pointing at
+# /opt/models, and builds the official Wan2.2-S2V template graph (extend
+# chain + first-frame fix) per request. SIGTERM (idle unload) stops both
+# processes and frees the GPU.
+#
+# VRAM: the Q4_K_M diffusion model is ~12.9 GiB on disk; ComfyUI-GGUF
+# dequantizes per layer and streams weights, with the umt5 text encoder and
+# VAE offloaded to RAM between phases (61 GiB host RAM is plenty). Peak is
+# ~14 GiB — fits a 16 GiB card once the video VRAM guard unloads the chat
+# LLM, TTS/ASR, embedding, image and music servers (LLAMASWAP_UNLOAD_ON_VIDEO).
+# Q5_K_M (~14.0 GiB on disk) also fits but with less headroom — swap
+# --unet-gguf for the Q5 file after downloading it.
+#
+# Length: the model samples in chunks of 77 frames (>= 73 required, = 1 mod
+# 4) at 16 fps, so the shortest take is one chunk = 5.0 s of video; longer
+# requests chain WanSoundImageToVideoExtend chunks (audio stays in sync
+# across chunk boundaries — the node buckets the audio embedding per chunk).
+#
+# Build the overlay (README "Enabling video generation in Docker"):
+#   docker build -f Dockerfile.video -t llamaswap-video:local .
+#   docker compose -f docker-compose.video.yml up -d
+#
+# Install the model files (scripts/download-models.sh):
+#   ./scripts/download-models.sh s2v-q4 s2v-umt5 s2v-vae s2v-wav2vec2
+#   # optional higher-quality unet: s2v-q5
+name: wan-s2v-14b
+description: "Wan2.2-S2V-14B Q4_K_M GGUF (ComfyUI + ComfyUI-GGUF) — audio-driven lip-sync video, first frame + speech in, mp4 out"
+role: video
+command:
+  binary: /opt/venv/bin/python
+  args:
+    - "-u"
+    - "/app/backend/wan_s2v_server.py"
+    - "--comfyui-dir"
+    - "/opt/ComfyUI"
+    - "--models-root"
+    - "/opt/models"
+    - "--unet-gguf"
+    - "Wan2.2-S2V-14B-GGUF/Wan2.2-S2V-14B-Q4_K_M.gguf"
+    - "--clip-gguf"
+    - "umt5-xxl-encoder-gguf/umt5-xxl-encoder-Q5_K_M.gguf"
+    - "--vae"
+    - "Wan2.1-common/wan_2.1_vae.safetensors"
+    - "--audio-encoder"
+    - "wav2vec2-large-xlsr-53-english"
+    # Per-generation budget (seconds). Must stay BELOW the video route's
+    # proxy timeout (app/main.py _VIDEO_UPSTREAM_TIMEOUT = 3900).
+    - "--timeout"
+    - "3000"
+  env:
+    # CUDA device 0 = the RTX 4070 Ti SUPER (gpu_group 4070ti). The video
+    # service's compose file reserves only the NVIDIA GPUs.
+    CUDA_VISIBLE_DEVICES: "0"
+host: 127.0.0.1
+port: 8111
+meta:
+  # VRAM guard affinity: runs on the RTX 4070 Ti SUPER (CUDA device 0).
+  gpu_group: 4070ti
+  family: wan2.2-s2v
+  capabilities: [video, lip-sync, audio-driven, image-to-video]
+  request_format: json
+  # Declared footprint for the Q4_K_M mix (unet + VAE + text-encoder phase,
+  # peak with ComfyUI's streaming weights).
+  vram_gb: 14

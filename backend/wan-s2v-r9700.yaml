@@ -1,0 +1,62 @@
+# OPTIONAL video-generation variant: Wan2.2-S2V-14B on the AMD R9700
+# (32 GiB, ROCm) instead of the RTX 4070 Ti SUPER.
+#
+# Read this first — on THIS deployment the R9700 is deliberately NOT used
+# for video:
+#   * the chat LLM (qwen4-35b) lives on the R9700 and fills it
+#     (~34/34 GiB); a video load there would evict it (the guards do that
+#     on gpu_group intersection) — and anything served through it;
+#   * Dockerfile.video installs the CUDA torch build; ROCm needs the ROCm
+#     wheel instead (see below).
+# It exists so a deployment that WANTS video on the R9700 (bigger card,
+# room for Q5_K_M or Q8_0 without streaming) has the shape ready: copy it,
+# rebuild the overlay with the ROCm torch wheel, and drop wan-s2v.yaml.
+#
+# ROCm build swap (Dockerfile.video): replace the CUDA torch install with
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/rocm7.0
+# (match the host ROCm release; the R9700 is gfx1201/RDNA4). ComfyUI then
+# sees the card through /dev/kfd + /dev/dri (docker-compose.gpu-rocm.yml
+# style devices) instead of the NVIDIA reservation, and HIP_VISIBLE_DEVICES
+# (not CUDA_VISIBLE_DEVICES) pins it.
+#
+# VRAM: 32 GiB fits Q5_K_M (~14.0 GiB) or even Q8_0 (~18.3 GiB) with room
+# for the VAE + text-encoder phases without aggressive streaming.
+name: wan-s2v-14b-r9700
+description: "Wan2.2-S2V-14B Q4_K_M GGUF on the R9700 (ROCm) — OPTIONAL variant, needs the ROCm torch build"
+role: video
+command:
+  binary: /opt/venv/bin/python
+  args:
+    - "-u"
+    - "/app/backend/wan_s2v_server.py"
+    - "--comfyui-dir"
+    - "/opt/ComfyUI"
+    - "--models-root"
+    - "/opt/models"
+    - "--unet-gguf"
+    - "Wan2.2-S2V-14B-GGUF/Wan2.2-S2V-14B-Q4_K_M.gguf"
+    - "--clip-gguf"
+    - "umt5-xxl-encoder-gguf/umt5-xxl-encoder-Q5_K_M.gguf"
+    - "--vae"
+    - "Wan2.1-common/wan_2.1_vae.safetensors"
+    - "--audio-encoder"
+    - "wav2vec2-large-xlsr-53-english"
+    - "--timeout"
+    - "3000"
+  env:
+    # ROCm device pin (the R9700 is the only AMD card in this container's
+    # view when the gpu-rocm devices are attached).
+    HIP_VISIBLE_DEVICES: "0"
+host: 127.0.0.1
+# Distinct port: both video yamls load in one registry (same role may share
+# addresses, but keeping them apart keeps /v1/models unambiguous). 8115 is
+# the next free backend slot (8112 = supertonic-3-stream TTS).
+port: 8115
+meta:
+  # VRAM guard affinity: the R9700 — conflicts with the chat LLM resident
+  # there (by design: loading video on the R9700 evicts it).
+  gpu_group: r9700
+  family: wan2.2-s2v
+  capabilities: [video, lip-sync, audio-driven, image-to-video]
+  request_format: json
+  vram_gb: 14
