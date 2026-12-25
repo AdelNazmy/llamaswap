@@ -94,6 +94,15 @@ RUN pip install --no-cache-dir --retries 15 --timeout 120 --resume-retries 10 \
         -r /opt/ComfyUI/requirements.txt \
         -r /opt/ComfyUI/custom_nodes/ComfyUI-GGUF/requirements.txt
 
+# demucs (4.1.0): song-stem separation on the same GPU — splits a generated
+# song into lead vocal + backing (the vocal stem drives the line table and
+# the lip-sync windows). htdemucs wants a few GB of VRAM: run it BETWEEN
+# video takes (wan-s2v peaks ~13.5 GiB of 16). Weights download on first
+# use (~80 MB) into the container's torch cache — set TORCH_HOME to a
+# mounted path (e.g. /opt/models/torch) to keep them across recreation.
+RUN pip install --no-cache-dir --retries 15 --timeout 120 --resume-retries 10 \
+        demucs==4.1.0
+
 # Runtime dirs ComfyUI writes to: input/ (the wrapper stages uploaded
 # frames + audio there), output/ (SaveVideo mp4s), user/ (settings),
 # temp/. models/audio_encoders/ holds the CONVERTED single-file wav2vec2
@@ -110,7 +119,7 @@ RUN mkdir -p /opt/ComfyUI/models/audio_encoders \
 # version for the ROCm variant). The real compatibility test (custom-node
 # import + a generated clip) needs the weights and a GPU, so it happens at
 # container boot / the smoke test, not here.
-RUN python -c "import torch, torchvision, av, safetensors, gguf, transformers, tokenizers, psutil, numpy, PIL, scipy, yaml, aiohttp, yarl, sqlalchemy, blake3, sentencepiece; \
+RUN python -c "import torch, torchvision, av, safetensors, gguf, transformers, tokenizers, psutil, numpy, PIL, scipy, yaml, aiohttp, yarl, sqlalchemy, blake3, sentencepiece, demucs; \
     print('video deps OK — torch', torch.__version__, '(cuda', torch.version.cuda, '/ hip', torch.version.hip, '), torchvision', torchvision.__version__)"
 
 # Re-stamp the llamaswap app + backend dirs over the base image's copies:
