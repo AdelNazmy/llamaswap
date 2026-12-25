@@ -1,110 +1,78 @@
-# Standalone compose for the FALLBACK/FAST-DRAFT video container: the CUDA
-# build (RTX 4070 Ti SUPER, 16 GiB) of the wan-s2v stack the PRIMARY R9700
-# container runs (docker-compose.video-r9700.yml). Per the owner's decision
-# the R9700 is the primary video GPU (port ${LLAMASWAP_VIDEO_PORT:-11440},
-# model "wan-s2v-14b", Q5_K_M, 720p); THIS one is the draft lane: Q4_K_M at
-# 480p (model "wan-s2v-14b-cuda", backend/wan-s2v.yaml), built by
-# Dockerfile.video FROM llamaswap:local, serving /v1/video/generations.
+# Compose overlay that bakes the video-generation stack (PyTorch + ComfyUI
+# + ComfyUI-GGUF) INTO the main llamaswap image — the fourth layer of the
+# chain deploy.sh builds:
 #
-# Deliberately SEPARATE from docker-compose.yml: the running llamaswap
-# container is never restarted, recreated, or port-bound by this file.
-#   * its own port: ${LLAMASWAP_VIDEO_FALLBACK_PORT:-11441}
-#     (the main stack uses 11434/9090/1234)
-#   * its own container name: llamaswap-video-cuda (the R9700 primary owns
-#     the plain "llamaswap-video" name and the kit-facing port)
-#   * NO ./data mount (the token SQLite stays container-local here, so it
-#     can never contend with the main instance's data/llamaswap_tokens.db)
-#   * build llamaswap:local FIRST (docker compose build on docker-compose.yml
-#     alone) — Dockerfile.video starts FROM it.
+#   1. base   Dockerfile          llama.cpp chat/embed + radiance/lucebox
+#   2. audio  Dockerfile.audio    audio.cpp (TTS/ASR/music) + whisper.cpp
+#   3. image  Dockerfile.image    stable-diffusion.cpp (sd-server)
+#   4. video  Dockerfile.video    torch (CUDA wheels) + ComfyUI + GGUF nodes
 #
-# Usage:
-#   docker compose -f docker-compose.video.yml build
-#   docker compose -f docker-compose.video.yml up -d
-#   curl localhost:11441/health
+# All four land on the SAME image tag (llamaswap:local): each overlay does
+# FROM llamaswap:local and re-tags, so the build order above matters
+# (rebuilding the base silently drops the layers stamped after it — same
+# caveat as audio/image). With this overlay the main container serves
+# /v1/video/generations itself (backend/wan-s2v.yaml + wan_s2v_server.py,
+# Wan2.2-S2V-14B GGUF lip-sync) — one image, one container, shared VRAM
+# guards; there are no separate video containers anymore.
 #
-# The film kit (or any client) then points at the PRIMARY container —
-# docker-compose.video-r9700.yml on ${LLAMASWAP_VIDEO_PORT:-11440} —
-# see the README "/v1/video/generations" section for the contract.
+# torch variant: CUDA wheels by default (PyPI torch==2.16.0 +
+# torchvision==0.29.1, cp314; the nvidia-* pip deps bundle the CUDA
+# runtime, only libcuda.so.1 comes from the host driver via the
+# gpu-nvidia overlay). A ROCm build (AMD, e.g. the R9700) is a rebuild
+# away — set in .env or shell:
+#   TORCH_INDEX_URL=https://download.pytorch.org/whl/rocm7.2
+#   TORCH_SPEC="torch==2.14.1+rocm7.2 torchvision==0.29.1+rocm7.2"
+# (backend/wan-s2v.yaml then wants HIP_VISIBLE_DEVICES instead of
+# CUDA_VISIBLE_DEVICES — see its header).
 #
-# To enable video INSIDE the main container instead (one process, shared
-# guards), rebuild llamaswap:local FROM llamaswap-video-rocm:local during a
-# maintenance window — README "Enabling video generation in Docker".
+# NOTE for the exl3 overlay: Dockerfile.exl3 pins torch 2.9.0+cu128,
+# which this layer's torch 2.16 cannot coexist with. Build exl3 WITHOUT
+# this overlay (deploy.sh --no-video) — never stack both.
+#
+# On `up`, the s2v-models-init one-shot service downloads the Wan2.2-S2V
+# weights into the shared /opt/models directory (host dir) before
+# llamaswap starts (~18 GB first run; the script skips existing files).
+# You can also run it manually:
+#   docker compose -f docker-compose.yml -f docker-compose.video.yml run --rm s2v-models-init
+#
+# Usage (normally via ./scripts/deploy.sh, which builds all four layers):
+#   docker compose -f docker-compose.yml -f docker-compose.video.yml build
+#   docker compose -f docker-compose.yml -f docker-compose.video.yml up -d
 services:
-  wan-s2v:
-    build:
-      context: .
-      dockerfile: Dockerfile.video
-    image: llamaswap-video-cuda:local
-    container_name: llamaswap-video-cuda
+  s2v-models-init:
+    image: alpine:3.20
+    container_name: llamaswap-s2v-models-init
     init: true
-    restart: unless-stopped
-    ports:
-      # The container itself listens on 11434 (the inherited llamaswap CMD);
-      # published on the FALLBACK video port so the primary's kit-facing
-      # port (${LLAMASWAP_VIDEO_PORT:-11440}) stays free.
-      - ${LLAMASWAP_VIDEO_FALLBACK_PORT:-11441}:11434
+    restart: "no"
     environment:
-      # Same ${VAR:-default} passthrough convention as docker-compose.yml —
-      # a .env file (or shell env) can override any of them. Defaults mirror
-      # app/config.py; see .env.example.
-      LLAMASWAP_HOST: "${LLAMASWAP_HOST:-0.0.0.0}"
-      LLAMASWAP_PORT: "${LLAMASWAP_PORT:-11434}"
-      LLAMASWAP_BACKEND_DIR: "${LLAMASWAP_BACKEND_DIR:-backend}"
-      LLAMASWAP_STARTUP_TIMEOUT: "${LLAMASWAP_STARTUP_TIMEOUT:-600.0}"
-      LLAMASWAP_STOP_TIMEOUT: "${LLAMASWAP_STOP_TIMEOUT:-30.0}"
-      LLAMASWAP_HEALTH_INTERVAL: "${LLAMASWAP_HEALTH_INTERVAL:-1.0}"
-      LLAMASWAP_IDLE_UNLOAD_SECONDS: "${LLAMASWAP_IDLE_UNLOAD_SECONDS:-300}"
-      # Video gets a 4-hour residency by default here: a reload means a
-      # ComfyUI boot + re-reading a ~13 GiB GGUF off disk, so the 300 s
-      # global default is a false economy (same reasoning as a 20 GB+ chat
-      # LLM's long idle window).
-      LLAMASWAP_IDLE_UNLOAD_VIDEO_SECONDS: "${LLAMASWAP_IDLE_UNLOAD_VIDEO_SECONDS:-14400}"
-      LLAMASWAP_AUDIO_VRAM_GUARD: "${LLAMASWAP_AUDIO_VRAM_GUARD:-true}"
-      LLAMASWAP_BLOCK_AUDIO_ON_BIG_LLM: "${LLAMASWAP_BLOCK_AUDIO_ON_BIG_LLM:-true}"
-      LLAMASWAP_UNLOAD_AUDIO_ON_BIG_LLM: "${LLAMASWAP_UNLOAD_AUDIO_ON_BIG_LLM:-true}"
-      LLAMASWAP_UNLOAD_ON_IMAGE: "${LLAMASWAP_UNLOAD_ON_IMAGE:-true}"
-      LLAMASWAP_UNLOAD_IMAGE_ON_LLM: "${LLAMASWAP_UNLOAD_IMAGE_ON_LLM:-true}"
-      LLAMASWAP_UNLOAD_IMAGE_ON_AUDIO: "${LLAMASWAP_UNLOAD_IMAGE_ON_AUDIO:-true}"
-      LLAMASWAP_UNLOAD_ON_MUSIC: "${LLAMASWAP_UNLOAD_ON_MUSIC:-true}"
-      LLAMASWAP_UNLOAD_MUSIC_ON_LLM: "${LLAMASWAP_UNLOAD_MUSIC_ON_LLM:-true}"
-      LLAMASWAP_UNLOAD_MUSIC_ON_AUDIO: "${LLAMASWAP_UNLOAD_MUSIC_ON_AUDIO:-true}"
-      LLAMASWAP_UNLOAD_IMAGE_ON_MUSIC: "${LLAMASWAP_UNLOAD_IMAGE_ON_MUSIC:-true}"
-      # Video-generation VRAM guards (see app/config.py): a video load stops
-      # the chat LLM / TTS / ASR / embedding / image / music servers first;
-      # chat, audio, image and music requests stop the video server.
-      LLAMASWAP_UNLOAD_ON_VIDEO: "${LLAMASWAP_UNLOAD_ON_VIDEO:-true}"
-      LLAMASWAP_UNLOAD_VIDEO_ON_LLM: "${LLAMASWAP_UNLOAD_VIDEO_ON_LLM:-true}"
-      LLAMASWAP_UNLOAD_VIDEO_ON_AUDIO: "${LLAMASWAP_UNLOAD_VIDEO_ON_AUDIO:-true}"
-      LLAMASWAP_UNLOAD_IMAGE_ON_VIDEO: "${LLAMASWAP_UNLOAD_IMAGE_ON_VIDEO:-true}"
-      LLAMASWAP_EMBEDDING_AUTO_START: "${LLAMASWAP_EMBEDDING_AUTO_START:-false}"
-      LLAMASWAP_LOG_LEVEL: "${LLAMASWAP_LOG_LEVEL:-INFO}"
-      LLAMASWAP_LOG_JSON: "${LLAMASWAP_LOG_JSON:-false}"
-      LLAMASWAP_AUDIO_TMP_DIR: "${LLAMASWAP_AUDIO_TMP_DIR:-/tmp/llamaswap-audio}"
-      LLAMASWAP_LLM_TMP_DIR: "${LLAMASWAP_LLM_TMP_DIR:-/tmp/llamaswap-llm}"
-      LLAMASWAP_API_KEY: "${LLAMASWAP_API_KEY:-}"
-      LLAMASWAP_ADMIN_KEY: "${LLAMASWAP_ADMIN_KEY:-}"
-      LLAMASWAP_MAX_CONCURRENCY: "${LLAMASWAP_MAX_CONCURRENCY:-0}"
-      # nvidia-container-toolkit: libcuda.so.1 + nvidia-smi from the host
-      # driver (same overlay semantics as docker-compose.gpu-nvidia.yml;
-      # graphics/Vulkan is not needed — torch only wants compute).
-      NVIDIA_DRIVER_CAPABILITIES: "compute,utility"
+      MODEL_ROOT: /opt/models
     volumes:
-      # Weights, read-only (aria2 downloads into the host dir).
-      - /opt/models:/opt/models:ro
-      # Live-editable backend dir: wan-s2v*.yaml + wan_s2v_server.py.
-      - ./backend:/app/backend
-      # NOTE: no ./data mount on purpose — see the header.
+      - ./scripts:/scripts:ro
+      - /opt/models:/opt/models # rw: download into the shared model root
+    command:
+      - /bin/sh
+      - -c
+      - "apk add --no-cache curl aria2 >/dev/null 2>&1 && exec sh /scripts/download-models.sh s2v-q4 s2v-umt5 s2v-vae s2v-wav2vec2"
+
+  llamaswap:
+    build:
+      # Replaces the base Dockerfile for THIS build: FROM llamaswap:local,
+      # stamps torch + ComfyUI, re-copies app/ + backend/. The base's
+      # additional_contexts are unused here but preserved by the merge.
+      dockerfile: Dockerfile.video
+      args:
+        # CUDA wheels by default (empty index = PyPI); .env or shell env
+        # overrides select the ROCm variant (see header).
+        TORCH_INDEX_URL: "${TORCH_INDEX_URL:-}"
+        TORCH_SPEC: "${TORCH_SPEC:-torch==2.16.0 torchvision==0.29.1}"
+    depends_on:
+      s2v-models-init:
+        condition: service_completed_successfully
+    environment:
+      # A video reload = a ComfyUI boot + re-reading a ~13 GiB GGUF —
+      # minutes, not seconds — so video gets a 4-hour residency instead of
+      # the 300 s global default.
+      LLAMASWAP_IDLE_UNLOAD_VIDEO_SECONDS: "${LLAMASWAP_IDLE_UNLOAD_VIDEO_SECONDS:-14400}"
     # ComfyUI/torch inference is single-process; 8 GiB of shared memory
     # keeps any tensor-board-style IPC off the 64 MiB default.
     shm_size: "8gb"
-    # NVIDIA GPU reservation (the RTX 4070 Ti SUPER; backend/wan-s2v.yaml
-    # pins CUDA_VISIBLE_DEVICES=0 inside the container). Requires
-    # nvidia-container-toolkit on the host, same as the main stack.
-    deploy:
-      resources:
-        reservations:
-          devices:
-            - driver: nvidia
-              count: all
-              capabilities:
-                - gpu

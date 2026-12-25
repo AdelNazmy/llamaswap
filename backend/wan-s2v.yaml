@@ -1,14 +1,20 @@
-# Video-generation model, FALLBACK/FAST-DRAFT config: Wan2.2-S2V-14B
-# (Q4_K_M GGUF) on the RTX 4070 Ti SUPER (16 GiB, CUDA), served by ComfyUI +
-# ComfyUI-GGUF through backend/wan_s2v_server.py — audio-driven lip-sync
-# video (a first frame + speech/song audio in, a 16 fps mp4 out).
+# Video-generation model: Wan2.2-S2V-14B (Q4_K_M GGUF) on the RTX
+# 4070 Ti SUPER (16 GiB, CUDA), served by ComfyUI + ComfyUI-GGUF through
+# backend/wan_s2v_server.py — audio-driven lip-sync video (a first frame +
+# speech/song audio in, a 16 fps mp4 out). This is THE video lane of the
+# main image: Dockerfile.video bakes CUDA torch + ComfyUI as the image's
+# fourth layer (docker-compose.video.yml), and this container serves it on
+# the main port. Measured on this rig (2026-12-25): 43.6 s/step at 832x480
+# with streamed Q4 weights -> ~15 min per 5 s take (one 77-frame chunk);
+# VRAM peak ~13.5 GiB.
 #
-# Per owner decision the PRIMARY video GPU is the R9700 (32 GiB, ROCm,
-# docker-compose.video-r9700.yml + backend/wan-s2v-r9700.yaml, model
-# "wan-s2v-14b"): 720p sung takes at Q5_K_M. This CUDA config is the
-# smaller/faster draft lane (480p Q4_K_M) and the one that runs on NVIDIA
-# hosts. The "-cuda" suffix sorts it after the primary so a request without
-# a model field picks the R9700 backend.
+# The "-cuda" suffix of the retired standalone lane is gone: with the
+# R9700 ROCm lane retired too (wan-s2v-r9700.yaml was deleted with the
+# standalone containers), this config is the only video model, so it owns
+# the plain name — modelless /v1/video/generations requests land here.
+# For the AMD R9700 (32 GiB), rebuild the image with the ROCm torch pair
+# (TORCH_INDEX_URL/TORCH_SPEC — see Dockerfile.video's header) and adjust
+# this file (HIP_VISIBLE_DEVICES + gpu_group r9700).
 #
 # NOT an OpenAI surface: video lives on /v1/video/generations, a JSON
 # dialect llamaswap translates to the wrapper's generic POST /v1/tasks/run
@@ -24,7 +30,7 @@
 # VRAM: the Q4_K_M diffusion model is ~12.9 GiB on disk; ComfyUI-GGUF
 # dequantizes per layer and streams weights, with the umt5 text encoder and
 # VAE offloaded to RAM between phases (61 GiB host RAM is plenty). Peak is
-# ~14 GiB — fits a 16 GiB card once the video VRAM guard unloads the chat
+# ~13.5 GiB — fits a 16 GiB card once the video VRAM guard unloads the chat
 # LLM, TTS/ASR, embedding, image and music servers (LLAMASWAP_UNLOAD_ON_VIDEO).
 # Q5_K_M (~14.0 GiB on disk) also fits but with less headroom — swap
 # --unet-gguf for the Q5 file after downloading it.
@@ -34,16 +40,13 @@
 # requests chain WanSoundImageToVideoExtend chunks (audio stays in sync
 # across chunk boundaries — the node buckets the audio embedding per chunk).
 #
-# Build the overlay (README "Enabling video generation in Docker"):
-#   docker build -f Dockerfile.video -t llamaswap-video-cuda:local .
-#   docker compose -f docker-compose.video.yml up -d
-#   # serve on ${LLAMASWAP_VIDEO_FALLBACK_PORT:-11441}
-#
-# Install the model files (scripts/download-models.sh):
+# Install the model files (deploy.sh checks these automatically; or
+# scripts/download-models.sh):
 #   ./scripts/download-models.sh s2v-q4 s2v-umt5 s2v-vae s2v-wav2vec2
 #   # optional higher-quality unet: s2v-q5
-name: wan-s2v-14b-cuda
-description: "Wan2.2-S2V-14B Q4_K_M GGUF on the 4070 Ti (CUDA) — audio-driven lip-sync video; fallback/fast-draft lane (480p)"
+#   # optional 4-step draft fast path (per-request opt-in): s2v-lora-rank64 / s2v-lora-rank128
+name: wan-s2v-14b
+description: "Wan2.2-S2V-14B Q4_K_M GGUF on the 4070 Ti (CUDA) — audio-driven lip-sync video; 480p drafts (720p-capable, minutes per take)"
 role: video
 command:
   binary: /opt/venv/bin/python
@@ -62,16 +65,26 @@ command:
     - "Wan2.1-common/wan_2.1_vae.safetensors"
     - "--audio-encoder"
     - "wav2vec2-large-xlsr-53-english"
+    # Distill-LoRA directory (published to ComfyUI's 'loras' path at boot):
+    # a request may opt into the 4-step draft fast path with
+    # "lora": "lightx2v_I2V_14B_480p_cfg_step_distill_rank64_bf16.safetensors"
+    # (or the rank128 file) + "lora_strength"; steps 4 + cfg 1 complete the
+    # recipe (~5 min per 5 s take instead of ~15). Omitted = the untouched
+    # 20-step quality path. Weights: s2v-lora-rank64 / s2v-lora-rank128
+    # (download-models.sh). LoRA names are plain file names inside this
+    # dir — no paths (the wrapper rejects them).
+    - "--loras-dir"
+    - "Wan2.2-Lightning-Loras"
     # Per-generation budget (seconds). Must stay BELOW the video route's
     # proxy timeout (app/main.py _VIDEO_UPSTREAM_TIMEOUT = 7200). 3000 s
-    # covers the CUDA draft lane comfortably (measured 43.9 s/step at
-    # 480p with streamed Q4 weights → ~15 min for a 5 s take); the R9700
-    # 720p lane (200 s/step → ~67 min) overrides this in its own yaml.
+    # covers 480p comfortably (measured 43.6 s/step at 480p with streamed
+    # Q4 weights → ~15 min for a 5 s take); 720p takes ~4.5x that per
+    # step — keep the budget in mind when raising resolution.
     - "--timeout"
     - "3000"
   env:
-    # CUDA device 0 = the RTX 4070 Ti SUPER (gpu_group 4070ti). The video
-    # service's compose file reserves only the NVIDIA GPUs.
+    # CUDA device 0 = the RTX 4070 Ti SUPER (gpu_group 4070ti). The
+    # gpu-nvidia overlay reserves the NVIDIA GPUs for the container.
     CUDA_VISIBLE_DEVICES: "0"
 host: 127.0.0.1
 port: 8111

@@ -21,7 +21,7 @@ dialect translated to audio.cpp's generic generation endpoint (caption +
 lyrics in, WAV song out). **Video generation** (Wan2.2-S2V-14B GGUF via
 ComfyUI) is served by `/v1/video/generations`, another small JSON dialect
 (a first-frame image + driving speech/song audio in, lip-synced 16 fps mp4
-out) — see "Enabling video generation in Docker" below.
+out) — see "Video generation in Docker" below.
 
 **The embedding server is on-demand by default** (set
 `LLAMASWAP_EMBEDDING_AUTO_START=true` to boot it at startup and keep it
@@ -96,7 +96,8 @@ Read it left to right:
 7. **VIDEO** = one on-demand video-generation server (Wan2.2-S2V-14B GGUF
    via ComfyUI, `backend/wan_s2v_server.py`) behind
    `/v1/video/generations` — a first frame + driving audio in, lip-synced
-   16 fps mp4 out. Optional; see "Enabling video generation in Docker".
+   16 fps mp4 out. Baked into the image's video layer — see "Video
+   generation in Docker".
 8. **VRAM guard** — a set of deterministic rules (below) instead of hoping
    the GPU evicts the right thing.
 
@@ -137,7 +138,7 @@ CUDA 0 and Vulkan 2 may be the same card).
 | TTS / ASR | `RoleServerManager` ×2 | on-demand per role, idle-unloaded                                             |
 | Image     | `RoleServerManager` ×1 | on-demand, idle-unloaded                                                      |
 | Music     | `RoleServerManager` ×1 | on-demand, idle-unloaded                                                      |
-| Video     | `RoleServerManager` ×1 | on-demand, idle-unloaded (set `LLAMASWAP_IDLE_UNLOAD_VIDEO_SECONDS` high — a reload reboots ComfyUI + re-reads a ~13 GiB GGUF; docker-compose.video.yml uses 14400) |
+| Video     | `RoleServerManager` ×1 | on-demand, idle-unloaded (`LLAMASWAP_IDLE_UNLOAD_VIDEO_SECONDS` — a reload reboots ComfyUI + re-reads a ~13 GiB GGUF; the video overlay defaults it to 14400) |
 
 `LLAMASWAP_IDLE_UNLOAD_SECONDS` (default **300**) is the baseline: except
 embedding, every loaded server is shut down after that many seconds with no
@@ -277,8 +278,7 @@ request (background relaunch).
 - **Video after chat:** the chat LLM, TTS/ASR, embedding, image, and music
   servers are all stopped; Wan2.2-S2V loads with the whole GPU and renders
   the take (minutes). The next chat/image/audio/music request unloads it —
-  or, on the standalone video container, it simply stays resident for
-  `LLAMASWAP_IDLE_UNLOAD_VIDEO_SECONDS`.
+  otherwise it stays resident for the video overlay's 4-hour idle window.
 - **Music after chat, two GPUs:** the chat LLM lives on the R9700
   (`gpu_group: r9700`) while music targets the 4070 Ti
   (`gpu_group: 4070ti`) — the chat LLM **stays resident** and only the
@@ -390,10 +390,9 @@ llamaswap/
 │   ├── qwen-image-2.1-uc.yaml# image: Qwen-Image 2.1 Uncensored via sd-server (role: image)
 │   ├── minimax-music3.yaml   # music: MiniMax Music 3 via audio.cpp (role: music)
 │   ├── wan-s2v.yaml          # video: Wan2.2-S2V-14B Q4_K_M via ComfyUI on the
-│   │                         #   4070 Ti (role: video; CUDA fallback/draft lane)
-│   ├── wan_s2v_server.py     # video wrapper: FastAPI in front of a ComfyUI child
-│   └── wan-s2v-r9700.yaml    # video PRIMARY: same model on the R9700 (ROCm),
-│                             #   Q5_K_M, 720p — via docker-compose.video-r9700.yml
+│   │                         #   4070 Ti (role: video; baked into the image by
+│   │                         #   Dockerfile.video + docker-compose.video.yml)
+│   └── wan_s2v_server.py     # video wrapper: FastAPI in front of a ComfyUI child
 ├── app/
 │   ├── config.py             # settings (env prefix LLAMASWAP_)
 │   ├── registry.py           # YAML → validated ModelConfig objects
@@ -493,8 +492,9 @@ translated to the backend's `POST /v1/tasks/run`:
 first frame + driving speech/song audio in, lip-synced 16 fps mp4 out
 (`response_format`: `mp4` binary by default, or `b64_json`/`json` for the
 backend's metadata JSON). See `backend/wan-s2v.yaml` and the
-"/v1/video/generations" API section below; the role needs the
-Dockerfile.video overlay (ComfyUI + GGUF nodes) to exist.
+"/v1/video/generations" API section below; the role needs the image's
+video layer (Dockerfile.video + docker-compose.video.yml — torch +
+ComfyUI + GGUF nodes, see "Video generation in Docker").
 
 `role: image` edits (`/v1/images/edits`) need vision weights for models
 whose text encoder is a GGUF — add `--llm_vision .../mmproj...gguf` to the
@@ -530,7 +530,8 @@ fight over the internal port.
 ## Quick start — from the Docker Hub image (no local build)
 
 The published image already contains the proxy, the llama.cpp / audio.cpp /
-whisper.cpp / sd-server backends, and ffmpeg — nothing is compiled locally.
+whisper.cpp / sd-server backends, the video layer (torch + ComfyUI, for
+`/v1/video/generations`), and ffmpeg — nothing is compiled locally.
 It bases on `ubuntu:26.04` (the deployment host's distro: the host-built
 backend binaries are glibc-2.43-linked and refuse to load on older glibc),
 and ships the ROCm runtime libs the HIP builds load at start — GPU access
@@ -946,9 +947,9 @@ trade-off for zh/en.
 # Qwen-Image 2.1 (alternative image backend)
 ./scripts/download-models.sh qwen-image-2.1-uc qwen-image-2.1-te qwen-image-2.1-vae
 
-# video generation (Wan2.2-S2V-14B via ComfyUI; needs the Dockerfile.video
-# overlay + docker-compose.video.yml — see "Enabling video generation
-# in Docker" below)
+# video generation (Wan2.2-S2V-14B via ComfyUI; the video layer is baked
+# into the image by Dockerfile.video + docker-compose.video.yml — see
+# "Video generation in Docker" below; deploy.sh checks these automatically)
 ./scripts/download-models.sh s2v-q4 s2v-umt5 s2v-vae s2v-wav2vec2
 ```
 
@@ -1152,105 +1153,109 @@ Without the overlay the `flux-schnell.yaml` model simply fails to spawn
 its (missing) binary — the proxy keeps running and reports the image role
 as stopped in `/health`. Delete the image YAML to hide it from `/v1/models`.
 
-### Enabling video generation in Docker (optional overlay)
+### Video generation in Docker (baked into the image)
 
 Video generation (Wan2.2-S2V-14B GGUF lip-sync: a first frame + driving
 speech/song audio in, a 16 fps mp4 out) is the one role that does NOT fit
 the host-built-binary pattern — its engine is ComfyUI + ComfyUI-GGUF +
-PyTorch, all pip-installed. So it ships as **separate image(s) +
-container(s)**: `Dockerfile.video` builds a video image FROM `llamaswap:local`
-(installs a pinned torch + torchvision pair, then ComfyUI v0.50.0 and the
-GGUF custom nodes, then re-copies `app/` + `backend/` so the video-role
-code is baked in). Two flavors exist, selected by build args:
-
-- **PRIMARY (R9700, 32 GiB ROCm)** — `docker-compose.video-r9700.yml`
-  builds `llamaswap-video-rocm:local` with
-  `TORCH_INDEX_URL=https://download.pytorch.org/whl/rocm7.2` and
-  `TORCH_SPEC="torch==2.14.1+rocm7.2 torchvision==0.29.1+rocm7.2"` (cp314
-  wheels; ROCm 7.2 matches the host's 7.2.3, gfx1201/RDNA4 included), runs
-  container `llamaswap-video` on the kit-facing port
-  `${LLAMASWAP_VIDEO_PORT:-11440}`, attaches `/dev/kfd` + `/dev/dri` (the
-  wheels are self-contained — never mount the host's `/opt/rocm`), and
-  serves model `wan-s2v-14b` (`backend/wan-s2v-r9700.yaml`, Q5_K_M,
-  720p-capable — a request without a `model` field lands here).
-- **FALLBACK / fast drafts (4070 Ti SUPER, 16 GiB CUDA)** —
-  `docker-compose.video.yml` builds `llamaswap-video-cuda:local` with the
-  default args (`torch==2.16.0 torchvision==0.29.1` — the cp314 pair; the
-  nvidia-* pip deps bundle the CUDA runtime, only libcuda.so.1 comes from
-  the host driver), runs container `llamaswap-video-cuda` on
-  `${LLAMASWAP_VIDEO_FALLBACK_PORT:-11441}` with an NVIDIA GPU reservation,
-  and serves model `wan-s2v-14b-cuda` (`backend/wan-s2v.yaml`, Q4_K_M,
-  480p drafts). The `-cuda` name sorts after the primary's, which is what
-  makes the modelless request pick the R9700.
-
-Both containers are isolated from the running llamaswap: own port, own
-name, no `./data` mount (no SQLite contention), `/opt/models` read-only,
-`./backend` mounted for live YAML/wrapper edits,
+PyTorch, all pip-installed. It ships as the image's FOURTH layer:
+`Dockerfile.video` builds FROM `llamaswap:local` (installs a pinned torch +
+torchvision pair, then ComfyUI v0.50.0 and the GGUF custom nodes, then
+re-copies `app/` + `backend/` so the video-role code is baked in), and
+`docker-compose.video.yml` wires that layer into the main stack: build
+args select the torch pair, `shm_size: 8gb` for ComfyUI, and
 `LLAMASWAP_IDLE_UNLOAD_VIDEO_SECONDS=14400` by default (a video reload is
-a ComfyUI boot + a multi-GiB GGUF re-read, not a 300 s eviction). The
-wrapper `backend/wan_s2v_server.py` manages a ComfyUI child process: at
-boot it converts the HF wav2vec2 audio encoder into ComfyUI's single-file
-`audio_encoders` format and rewrites `extra_model_paths.yaml` to point at
-the GGUF weights; per request it builds the official Wan2.2-S2V graph
-(chunked: 77-frame chunks at 16 fps, ≥ 73 required, so the shortest take
-is one chunk = 5.0 s and a `duration` rounds to whole chunks), streams the
-prompt, and returns the mp4.
+a ComfyUI boot + a multi-GiB GGUF re-read, not a 300 s eviction). One
+image, one container, shared VRAM guards — the former standalone video
+containers (ports 11440/11441) are retired.
+
+- **DEFAULT (CUDA)** — PyPI wheels (`torch==2.16.0 torchvision==0.29.1`,
+  cp314): the nvidia-* pip deps bundle the CUDA runtime, only
+  `libcuda.so.1` comes from the host driver via nvidia-container-toolkit
+  (the gpu-nvidia overlay). Serves model `wan-s2v-14b`
+  (`backend/wan-s2v.yaml`, Q4_K_M, 480p — 720p works but is ~4.5x slower
+  per step). Measured on the 16 GiB 4070 Ti SUPER (2026-12-25): 43.6
+  s/step at 832×480, ~15 min per 5 s take, VRAM peak ~13.5 GiB, PCIe
+  Gen4 stable end to end.
+- **AMD/RDNA4 (R9700) rebuild** — same file, two build args swap the CUDA
+  torch pair for the ROCm one (verified cp314 wheels, ROCm 7.2 matching a
+  7.2.x host; gfx1201 is in the wheel's target list). Set via .env or
+  shell:
+  TORCH_INDEX_URL=https://download.pytorch.org/whl/rocm7.2
+  TORCH_SPEC="torch==2.14.1+rocm7.2 torchvision==0.29.1+rocm7.2"
+  then adjust `backend/wan-s2v.yaml` (`HIP_VISIBLE_DEVICES`,
+  `gpu_group: r9700`) and run with `/dev/kfd` + `/dev/dri` from the
+  gpu-rocm overlay. Never mount the host's `/opt/rocm` — the wheels are
+  self-contained.
+- **exl3 conflict** — `Dockerfile.exl3` pins torch 2.9.0+cu128, which the
+  video layer's torch 2.16 cannot coexist with. Build exl3 with
+  `deploy.sh --no-video`; never stack both.
+
+The wrapper `backend/wan_s2v_server.py` manages a ComfyUI child process:
+at boot it converts the HF wav2vec2 audio encoder into ComfyUI's
+single-file `audio_encoders` format and rewrites `extra_model_paths.yaml`
+to point at the GGUF weights (and the distill-LoRA dir at `loras:`); per
+request it builds the official Wan2.2-S2V graph (chunked: 77-frame chunks
+at 16 fps, ≥ 73 required, so the shortest take is one chunk = 5.0 s and a
+`duration` rounds to whole chunks), streams the prompt, and returns the
+mp4 — with the driving audio muxed in as the take's own soundtrack, which
+is exactly what a sync-as-path aligner consumes.
+
+**Sung takes, the film-kit way** (the recipe's "a model that hears the
+song", for free): feed the lead-vocal stem — cut to exactly the take's
+length (whole seconds, 4–15), opening on ~0.7 s of silence, everything
+outside the shot's lines silenced — as `audio`, and a first frame of her
+(lips closed or just parted) as `image`. One or two lines per take. Draft
+with the Lightning 4-step LoRA (`"lora": "...rank64...",
+"lora_strength": 1.0, "steps": 4, "cfg": 1.0` — ~5 min per take), pick by
+ear, re-render keepers at the full 20 steps. Identity rides on the first
+frame alone (S2V takes one image — no reference-sheet input), so use a
+good image-model first frame and keep takes short.
 
 ```bash
-# weights first (~18 GB: GGUF + umt5 encoder + VAE + wav2vec2; add s2v-q5
-# for the R9700 primary's Q5_K_M — ~30 GB total)
-./scripts/download-models.sh s2v-q4 s2v-q5 s2v-umt5 s2v-vae s2v-wav2vec2
+# weights (~18 GB: Q4 GGUF + umt5 encoder + VAE + wav2vec2 + rank64 LoRA;
+# deploy.sh checks these automatically — this is only needed standalone)
+./scripts/download-models.sh s2v-q4 s2v-umt5 s2v-vae s2v-wav2vec2 s2v-lora-rank64
 
-# 1. build the base image first (Dockerfile.video starts FROM it)
-docker compose build
+# build the four layers (deploy.sh does exactly this; base first —
+# Dockerfile.video starts FROM llamaswap:local)
+docker compose -f docker-compose.yml build
+docker compose -f docker-compose.yml -f docker-compose.audio.yml build
+docker compose -f docker-compose.yml -f docker-compose.image.yml build
+docker compose -f docker-compose.yml -f docker-compose.video.yml build
+docker compose -f docker-compose.yml -f docker-compose.video.yml up -d
 
-# 2. primary: R9700 / ROCm container
-docker compose -f docker-compose.video-r9700.yml build
-docker compose -f docker-compose.video-r9700.yml up -d
-
-# 2b. optional fallback: 4070 Ti / CUDA draft container
-docker compose -f docker-compose.video.yml build
-docker compose -f docker-compose.video.yml up -d
-
-# 3. verify (video role boots on FIRST /v1/video/generations request,
-#    not at container start — /health answers as soon as the proxy is up)
-curl -s localhost:11440/health | jq '{roles: .roles | keys}'
+# verify (video role boots on FIRST /v1/video/generations request, not at
+# container start — /health answers as soon as the proxy is up)
+curl -s localhost:11434/health | jq '{roles: .roles | keys}'
 ```
 
 Quick smoke test (smallest legal take: one 77-frame chunk ≈ 5.0 s of
-audio, 480p on the fallback, 720p on the primary):
+audio, 480p):
 
 ```bash
 # any ~5 s speech/song clip + a portrait first frame; base64 is the safe
 # encoding — the container only sees /opt/models and its own temp dirs
 AUDIO_B64=$(base64 -w0 speech.wav)
 IMAGE_B64=$(base64 -w0 portrait.png)
-curl -s localhost:11440/v1/video/generations \
+curl -s localhost:11434/v1/video/generations \
   -H 'Content-Type: application/json' \
-  -d "{\"model\": \"wan-s2v-14b\", \"image\": \"$IMAGE_B64\", \"audio\": \"$AUDIO_B64\", \"duration\": 5, \"resolution\": \"720p\"}" \
+  -d "{\"model\": \"wan-s2v-14b\", \"image\": \"$IMAGE_B64\", \"audio\": \"$AUDIO_B64\", \"duration\": 5, \"resolution\": \"480p\"}" \
   -o take.mp4
 ffprobe -v error -show_entries stream=nb_frames,r_frame_rate -of csv take.mp4
-# expect ~80 frames @ 16 fps for one chunk
+# expect ~80 frames @ 16 fps
 ```
 
-Two deployment notes:
+Deployment notes:
 
-- **The main container is not touched.** It never needs a restart for this
-  feature: the video containers are separate images/containers/ports. After
-  the main container's NEXT restart it will also list the `wan-s2v*` models
-  in `/v1/models` (it shares the `./backend` mount) — harmless: without
-  `/opt/ComfyUI` in that image, requesting one fails fast with a clean 503.
-  To enable video INSIDE the main container instead (one process, shared
-  VRAM guards), rebuild it FROM the primary video image during a
-  maintenance window: change `Dockerfile`'s `FROM llamaswap:local` to
-  `FROM llamaswap-video-rocm:local` (or tag `llamaswap-video-rocm:local`
-  as `llamaswap:local`), then `docker compose build && up -d`.
-- **Which card serves which model.** Each container lists BOTH
-  `wan-s2v*` configs (shared `./backend` mount), but the images are not
-  interchangeable — the ROCm container can only execute `wan-s2v-14b`
-  (HIP) and the CUDA container only `wan-s2v-14b-cuda`. Point clients at
-  the primary's port 11440 and use `wan-s2v-14b-cuda` + port 11441 only
-  for fast drafts.
+- **One container for everything.** Video lives in the main container on
+  the main port (11434/9090/1234 aliases) with the shared VRAM guard: a
+  video load evicts chat/audio/embedding/image/music; every other
+  request evicts video in turn.
+- **Build order is load order.** Each layer re-tags `llamaswap:local`
+  FROM the previous one, so the four `build` commands above must run in
+  order — rebuilding the base out of order silently drops the layers
+  stamped after it.
 
 ### GPU access (per-vendor overlay)
 
@@ -1691,16 +1696,18 @@ curl -s localhost:11434/v1/audio/music \
     "response_format": "wav"
   }' -o song.wav
 
-# video generation (Wan2.2-S2V-14B via ComfyUI, standalone video container
-# on :11440 — see "Enabling video generation in Docker"): first frame +
-# driving audio in, lip-synced 16 fps mp4 out. image/audio accept base64,
-# data: URLs, or paths visible INSIDE the container (base64 is the safe
-# one). duration is rounded to whole generation chunks (one chunk = 80
-# frames = 5.0 s at 16 fps, the shortest legal take); the response's
-# duration_sec is the actual length — trim in the cut stage.
+# video generation (Wan2.2-S2V-14B via ComfyUI, baked into this image —
+# see "Video generation in Docker"): first frame + driving audio in,
+# lip-synced 16 fps mp4 out. image/audio accept base64, data: URLs, or
+# paths visible INSIDE the container (base64 is the safe one). duration is
+# rounded to whole generation chunks (one chunk = 80 frames = 5.0 s at
+# 16 fps, the shortest legal take); the response's duration_sec is the
+# actual length — trim in the cut stage. For film-kit sung takes, audio is
+# the lead-vocal stem cut to exactly the take's length (whole seconds,
+# ~0.7 s of silence first); drafts can opt into the 4-step Lightning LoRA.
 AUDIO_B64=$(base64 -w0 speech.wav)
 IMAGE_B64=$(base64 -w0 portrait.png)
-curl -s localhost:11440/v1/video/generations \
+curl -s localhost:11434/v1/video/generations \
   -H 'Content-Type: application/json' \
   -d "{
     \"model\": \"wan-s2v-14b\",
@@ -1713,20 +1720,20 @@ curl -s localhost:11440/v1/video/generations \
   }" -o take.mp4
 
 # ... or the metadata JSON instead of the binary:
-curl -s localhost:11440/v1/video/generations \
+curl -s localhost:11434/v1/video/generations \
   -H 'Content-Type: application/json' \
   -d "{\"image\": \"$IMAGE_B64\", \"audio\": \"$AUDIO_B64\", \"duration\": 5, \"response_format\": \"json\"}" | jq 'del(.video)'
 # -> {width, height, fps: 16, frames, duration_sec, seed, chunks,
 #     chunk_length, steps, cfg, elapsed_sec, model}
 
-# FAST DRAFTS: the optional Lightning 4-step distill LoRA (installed via
-# ./scripts/download-models.sh s2v-lora-rank64). Per-request opt-in only —
-# the default path never touches it (finals keep the full 20 steps).
-# Note: the LoRA was not trained for S2V upstream; expect motion/quality
-# loss — previews and pacing checks, then re-render keepers in full quality.
-curl -s localhost:11440/v1/video/generations \
+# FAST DRAFTS: the Lightning 4-step distill LoRA (downloaded by deploy.sh;
+# s2v-lora-rank64). Per-request opt-in only — the default path never
+# touches it (finals keep the full 20 steps). Note: the LoRA was not
+# trained for S2V upstream; expect motion/quality loss — previews and
+# pacing checks, then re-render keepers in full quality.
+curl -s localhost:11434/v1/video/generations \
   -H 'Content-Type: application/json' \
-  -d "{\"model\": \"wan-s2v-14b\", \"image\": \"$IMAGE_B64\", \"audio\": \"$AUDIO_B64\", \"duration\": 5, \"resolution\": \"720p\", \"lora\": \"lightx2v_I2V_14B_480p_cfg_step_distill_rank64_bf16.safetensors\", \"lora_strength\": 1.0, \"steps\": 4, \"cfg\": 1.0}" \
+  -d "{\"model\": \"wan-s2v-14b\", \"image\": \"$IMAGE_B64\", \"audio\": \"$AUDIO_B64\", \"duration\": 5, \"resolution\": \"480p\", \"lora\": \"lightx2v_I2V_14B_480p_cfg_step_distill_rank64_bf16.safetensors\", \"lora_strength\": 1.0, \"steps\": 4, \"cfg\": 1.0}" \
   -o draft.mp4
 ```
 
@@ -1791,9 +1798,9 @@ r = requests.post("http://localhost:11434/v1/audio/music", json={
 })
 open("song.wav", "wb").write(r.content)
 
-# video generation (standalone video container on :11440)
+# video generation (the image's video layer, same port)
 import base64, requests
-r = requests.post("http://localhost:11440/v1/video/generations", json={
+r = requests.post("http://localhost:11434/v1/video/generations", json={
     "model": "wan-s2v-14b",
     "image": base64.b64encode(open("portrait.png", "rb").read()).decode(),
     "audio": base64.b64encode(open("speech.wav", "rb").read()).decode(),

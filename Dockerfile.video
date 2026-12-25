@@ -1,37 +1,38 @@
-# Video-generation overlay: ComfyUI + ComfyUI-GGUF + CUDA torch on top of
+# Video-generation layer: ComfyUI + ComfyUI-GGUF + CUDA torch on top of
 # llamaswap:local, for the "video" role — Wan2.2-S2V-14B GGUF lip-sync
 # video (first frame + speech/song audio in, 16 fps mp4 out) served by
 # backend/wan_s2v_server.py through /v1/video/generations.
 #
-# This is a SEPARATE image + container: docker-compose.video-r9700.yml runs
-# the PRIMARY one (AMD R9700, ROCm wheels via the build args below, kit
-# port ${LLAMASWAP_VIDEO_PORT:-11440}) and docker-compose.video.yml the
-# FALLBACK fast-draft one (NVIDIA, default args, port
-# ${LLAMASWAP_VIDEO_FALLBACK_PORT:-11441}) — so the running llamaswap
-# container is never touched. To enable video inside the MAIN container
-# instead, rebuild it FROM the ROCm image during a maintenance window (see
-# README "Enabling video generation in Docker").
+# This is the FOURTH layer of the ONE main image — deploy.sh builds the
+# chain base -> audio -> image -> video, all landing on the SAME
+# llamaswap:local tag (each overlay does FROM llamaswap:local and re-tags,
+# so the order matters; rebuilding the base silently drops the layers
+# stamped after it). Compose wiring: docker-compose.video.yml. One image,
+# one container, shared VRAM guards — there are no separate video
+# containers anymore.
 #
-# Usage:
-#   docker compose build                    # llamaswap:local must exist first
-#   docker build -f Dockerfile.video -t llamaswap-video:local .
-#   docker compose -f docker-compose.video.yml up -d
+# Usage (normally via ./scripts/deploy.sh, which builds all four layers):
+#   docker compose -f docker-compose.yml build                    # base
+#   docker compose -f docker-compose.yml -f docker-compose.audio.yml build
+#   docker compose -f docker-compose.yml -f docker-compose.image.yml build
+#   docker compose -f docker-compose.yml -f docker-compose.video.yml build
+#
+# torch ships prebuilt CUDA 13 wheels (its nvidia-* pip deps bundle the
+# CUDA runtime; only libcuda.so.1 comes from the host driver via
+# nvidia-container-toolkit — the gpu-nvidia overlay), so unlike
+# Dockerfile.image/.audio NOTHING is compiled or stamped on the host and
+# no CUDA closure staging is needed here.
 #
 # AMD/RDNA4 (R9700) variant — same file, two build args swap the CUDA torch
 # pair for the ROCm one (verified cp314 wheels, ROCm 7.2 matching a 7.2.x
-# host; gfx1201 is in the wheel's target list):
-#   docker build -f Dockerfile.video -t llamaswap-video-rocm:local \
-#     --build-arg TORCH_INDEX_URL=https://download.pytorch.org/whl/rocm7.2 \
-#     --build-arg TORCH_SPEC="torch==2.14.1+rocm7.2 torchvision==0.29.1+rocm7.2" .
-# and run it with /dev/kfd + /dev/dri instead of the NVIDIA reservation
-# (docker-compose.video-r9700.yml; backend/wan-s2v-r9700.yaml sets
-# HIP_VISIBLE_DEVICES).
-#
-# Unlike Dockerfile.image/.audio, NOTHING is compiled or stamped on the
-# host: torch ships prebuilt CUDA 13 wheels (its nvidia-* pip deps bundle
-# the CUDA runtime; only libcuda.so.1 comes from the host driver via
-# nvidia-container-toolkit — the gpu-nvidia overlay), so no CUDA closure
-# staging is needed here. The ROCm wheels are self-contained the same way.
+# host; gfx1201 is in the wheel's target list). Set them via .env or shell
+# (docker-compose.video.yml passes TORCH_INDEX_URL/TORCH_SPEC through):
+#   TORCH_INDEX_URL=https://download.pytorch.org/whl/rocm7.2 \
+#   TORCH_SPEC="torch==2.14.1+rocm7.2 torchvision==0.29.1+rocm7.2" \
+#     docker compose -f docker-compose.yml -f docker-compose.video.yml build
+# The ROCm wheels are self-contained the same way (run with /dev/kfd +
+# /dev/dri from the gpu-rocm overlay; backend/wan-s2v.yaml then wants
+# HIP_VISIBLE_DEVICES instead of CUDA_VISIBLE_DEVICES).
 
 FROM llamaswap:local
 

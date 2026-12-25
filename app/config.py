@@ -113,8 +113,8 @@ class Settings(BaseSettings):
     idle_unload_image_seconds: Optional[float] = None
     idle_unload_music_seconds: Optional[float] = None
     # A video reload means a ComfyUI boot + re-reading a ~13 GiB GGUF off
-    # disk — minutes, not seconds. docker-compose.video.yml defaults this
-    # to 14400 for the standalone video container.
+    # disk — minutes, not seconds. docker-compose.video.yml (the image's
+    # video layer) defaults this to 14400.
     idle_unload_video_seconds: Optional[float] = None
 
     @field_validator(
