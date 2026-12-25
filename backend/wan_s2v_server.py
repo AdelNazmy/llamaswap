@@ -16,7 +16,9 @@ with nothing but a timeout override:
         "chunks": 1,                 # OR explicit chunk count (wins over duration)
         "width": 832, "height": 480, # multiples of 16 (also: resolution "480p"/"720p")
         "steps": 20, "cfg": 6.0, "seed": 12345,
-        "chunk_length": 77}}
+        "chunk_length": 77,
+        "lora": "lightx2v_..._rank64_bf16.safetensors",  # optional distill
+        "lora_strength": 1.0}}                           #   (4-step fast path)
     -> 200 {"video": "<base64 mp4>", "width", "height", "fps": 16,
             "frames", "duration_sec", "seed", "chunks", "elapsed_sec", "model"}
     -> error: {"error": {"message": "...", "type": "..."}} with a 4xx/5xx status
@@ -65,6 +67,10 @@ Args (besides --host/--port):
   --clip-gguf        umt5-xxl encoder GGUF (abs, or relative to --models-root)
   --vae              wan_2.1 VAE safetensors (abs, or relative to --models-root)
   --audio-encoder    wav2vec2 DIRECTORY (abs, or relative to --models-root)
+  --loras-dir        distill-LoRA DIRECTORY (published to ComfyUI 'loras')
+  --lora             default distill LoRA file name (request 'lora' wins;
+                     absent everywhere = the quality path, no LoRA)
+  --lora-strength    LoRA strength (default 1.0)
   --comfyui-port     ComfyUI port (default: first free 127.0.0.1 port)
   --timeout          per-generation budget in seconds (default 3000)
 """
@@ -240,8 +246,8 @@ def _convert_audio_encoder(src: Path, dst: Path) -> None:
 # ---------------------------------------------------------------------------
 
 def _write_extra_model_paths(comfyui_dir: Path, models_root: Path,
-                             unet_gguf: Path, clip_gguf: Path,
-                             vae: Path) -> Path:
+                             unet_gguf: Path, clip_gguf: Path, vae: Path,
+                             loras_dir: Optional[Path] = None) -> Path:
     """Write <comfyui>/extra_model_paths.yaml mapping the shared model root.
 
     ComfyUI reads this file at import time; the wrapper rewrites it on every
@@ -249,7 +255,9 @@ def _write_extra_model_paths(comfyui_dir: Path, models_root: Path,
     source of truth. ``audio_encoders`` deliberately stays on ComfyUI's
     default dir: the converted single-file encoder is staged there (the raw
     HF directory must NOT be listed — its model.safetensors would be
-    listable but load as garbage).
+    listable but load as garbage). ``loras`` lists the distill-LoRA
+    directory when --loras-dir is configured (request-level "lora" needs
+    ComfyUI to see the files).
     """
     def rel(p: Path) -> str:
         try:
@@ -258,7 +266,7 @@ def _write_extra_model_paths(comfyui_dir: Path, models_root: Path,
             return str(p)  # absolute path outside the models root
 
     path = comfyui_dir / "extra_model_paths.yaml"
-    path.write_text(
+    text = (
         "# Managed by backend/wan_s2v_server.py — rewritten on every boot.\n"
         "wan_s2v:\n"
         f"    base_path: {models_root}\n"
@@ -268,6 +276,9 @@ def _write_extra_model_paths(comfyui_dir: Path, models_root: Path,
         f"    text_encoders: {rel(clip_gguf.parent)}\n"
         f"    vae: {rel(vae.parent)}\n"
     )
+    if loras_dir is not None:
+        text += f"    loras: {rel(loras_dir)}\n"
+    path.write_text(text)
     return path
 
 
@@ -432,6 +443,24 @@ def build_graph(*, req_id: str, unet_name: str, clip_name: str,
     the comfy.org hub template exactly (batch_index = n_chunks, the
     template's "Batch sizes" primitive).
     """
+def build_graph(*, req_id: str, unet_name: str, clip_name: str,
+                vae_name: str, encoder_name: str, image_name: str,
+                audio_name: str, prompt: str, negative_prompt: str,
+                width: int, height: int, chunk_length: int, n_chunks: int,
+                steps: int, cfg: float, seed: int,
+                lora_name: Optional[str] = None,
+                lora_strength: float = 1.0) -> dict[str, Any]:
+    """The official Wan2.2-S2V template graph, GGUF loaders, n chunks.
+
+    Node ids are plain strings; the extend chain + first-frame fix follow
+    the comfy.org hub template exactly (batch_index = n_chunks, the
+    template's "Batch sizes" primitive).
+
+    ``lora_name`` (optional) splices a LoraLoaderModelOnly between
+    ModelSamplingSD3 and every KSampler — the Lightning 4-step distill
+    path (request "lora"/"lora_strength" or --lora/--lora-strength). The
+    default graph has NO LoRA: finals run the untouched quality path.
+    """
     g: dict[str, Any] = {}
     g["1"] = {"class_type": "UnetLoaderGGUF",
               "inputs": {"unet_name": unet_name}}
@@ -448,6 +477,14 @@ def build_graph(*, req_id: str, unet_name: str, clip_name: str,
               "inputs": {"text": negative_prompt, "clip": ["2", 0]}}
     g["9"] = {"class_type": "ModelSamplingSD3",
               "inputs": {"shift": 8, "model": ["1", 0]}}
+    # Model source for the samplers: straight from ModelSamplingSD3, or
+    # through the LoRA loader when a distill LoRA is requested.
+    model_ref = ["9", 0]
+    if lora_name:
+        g["13"] = {"class_type": "LoraLoaderModelOnly",
+                   "inputs": {"model": ["9", 0], "lora_name": lora_name,
+                              "strength_model": lora_strength}}
+        model_ref = ["13", 0]
     g["10"] = {"class_type": "AudioEncoderEncode",
                "inputs": {"audio_encoder": ["4", 0], "audio": ["6", 0]}}
     g["11"] = {"class_type": "WanSoundImageToVideo", "inputs": {
@@ -458,7 +495,7 @@ def build_graph(*, req_id: str, unet_name: str, clip_name: str,
     g["12"] = {"class_type": "KSampler", "inputs": {
         "seed": seed, "steps": steps, "cfg": cfg,
         "sampler_name": "uni_pc", "scheduler": "simple", "denoise": 1.0,
-        "model": ["9", 0], "positive": ["11", 0], "negative": ["11", 1],
+        "model": model_ref, "positive": ["11", 0], "negative": ["11", 1],
         "latent_image": ["11", 2]}}
 
     # Extend chain: chunk k conditions on ALL previous latents (motion
@@ -475,7 +512,7 @@ def build_graph(*, req_id: str, unet_name: str, clip_name: str,
         g[ks_id] = {"class_type": "KSampler", "inputs": {
             "seed": (seed + k) % (2 ** 32), "steps": steps, "cfg": cfg,
             "sampler_name": "uni_pc", "scheduler": "simple", "denoise": 1.0,
-            "model": ["9", 0], "positive": [ext_id, 0],
+            "model": model_ref, "positive": [ext_id, 0],
             "negative": [ext_id, 1], "latent_image": [ext_id, 2]}}
         if k < n_chunks - 1:
             cat_id = str(60 + k)
@@ -538,6 +575,7 @@ class VideoBackend:
             log(f"audio encoder already staged: {encoder_dst}")
         _write_extra_model_paths(
             a.comfyui_dir, a.models_root, a.unet_gguf, a.clip_gguf, a.vae,
+            loras_dir=a.loras_dir,
         )
         for label, path in (("unet GGUF", a.unet_gguf), ("CLIP GGUF", a.clip_gguf),
                             ("VAE", a.vae)):
@@ -606,6 +644,20 @@ class VideoBackend:
         cfg = float(req.get("cfg") if req.get("cfg") is not None else 6.0)
         seed = int(req.get("seed")) if req.get("seed") is not None \
             else int.from_bytes(os.urandom(4), "big")
+
+        # Optional Lightning distill LoRA (4-step fast path). The request
+        # field wins over the server default; absent from both = no LoRA
+        # (the quality path). The name is a file inside the configured
+        # loras dir (extra_model_paths.yaml "loras:") — no paths allowed.
+        lora = str(req.get("lora") or a.lora or "").strip()
+        if lora in ("/", ".", "..") or "/" in lora or "\\" in lora:
+            raise ValueError(
+                f"invalid lora name '{lora}' (a file name inside the "
+                "server's loras dir, not a path)"
+            )
+        lora_strength = float(req.get("lora_strength")
+                              if req.get("lora_strength") is not None
+                              else a.lora_strength)
         prompt = str(req.get("prompt") or DEFAULT_PROMPT)
         negative_prompt = str(
             req.get("negative_prompt")
@@ -627,14 +679,16 @@ class VideoBackend:
             prompt=prompt, negative_prompt=negative_prompt,
             width=width, height=height, chunk_length=chunk_length,
             n_chunks=n_chunks, steps=steps, cfg=cfg, seed=seed,
+            lora_name=lora or None, lora_strength=lora_strength,
         )
 
         out_frames = 80 * n_chunks + 1 - n_chunks  # see module docstring
         expected_seconds = out_frames / FPS
 
         log(f"request {req_id}: {width}x{height}, {n_chunks} chunk(s) "
-            f"x {chunk_length} frames, steps={steps} cfg={cfg} seed={seed} "
-            f"-> ~{out_frames} frames ({expected_seconds:.2f}s)")
+            f"x {chunk_length} frames, steps={steps} cfg={cfg} seed={seed}"
+            + (f" lora={lora}@{lora_strength}" if lora else "")
+            + f" -> ~{out_frames} frames ({expected_seconds:.2f}s)")
         t0 = time.monotonic()
         try:
             async with self.gen_lock:
@@ -661,6 +715,7 @@ class VideoBackend:
             "steps": steps, "cfg": cfg,
             "elapsed_sec": round(elapsed, 1),
             "model": body.get("model") or "wan2.2-s2v",
+            **({"lora": lora, "lora_strength": lora_strength} if lora else {}),
         }
 
     async def _submit(self, graph: dict[str, Any]) -> str:
@@ -840,6 +895,16 @@ def build_parser() -> argparse.ArgumentParser:
                              "model.safetensors")
     parser.add_argument("--comfyui-port", type=int, default=0,
                         help="0 = first free 127.0.0.1 port")
+    parser.add_argument("--loras-dir", type=str, default=None,
+                        help="DIRECTORY (abs, or relative to --models-root) "
+                             "of distill LoRA files, published to ComfyUI "
+                             "via extra_model_paths.yaml 'loras:'")
+    parser.add_argument("--lora", type=str, default=None,
+                        help="default distill LoRA file name (inside "
+                             "--loras-dir) applied when a request omits "
+                             "'lora'; requests can also name their own")
+    parser.add_argument("--lora-strength", type=float, default=1.0,
+                        help="strength for the LoRA path (default 1.0)")
     parser.add_argument("--timeout", type=float, default=GENERATION_TIMEOUT,
                         help="per-generation budget in seconds")
     return parser
@@ -855,6 +920,8 @@ def main() -> None:
     args.clip_gguf = _resolve(args.clip_gguf, args.models_root)
     args.vae = _resolve(args.vae, args.models_root)
     args.audio_encoder_dir = _resolve(args.audio_encoder, args.models_root)
+    args.loras_dir = (_resolve(args.loras_dir, args.models_root)
+                      if args.loras_dir else None)
     args.comfyui_port = args.comfyui_port or _free_port()
 
     backend = VideoBackend(args)

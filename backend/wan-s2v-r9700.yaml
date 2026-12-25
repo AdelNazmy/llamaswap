@@ -53,6 +53,12 @@ command:
     - "Wan2.1-common/wan_2.1_vae.safetensors"
     - "--audio-encoder"
     - "wav2vec2-large-xlsr-53-english"
+    # Distill-LoRA directory for the per-request Lightning 4-step fast path
+    # (scripts/download-models.sh s2v-lora-rank64). The DEFAULT request has
+    # NO LoRA: finals run the untouched quality path; a request opts in
+    # with {"lora": "<file>", "lora_strength": 1.0, "steps": 4, "cfg": 1.0}.
+    - "--loras-dir"
+    - "Wan2.2-Lightning-Loras"
     # Per-generation budget (seconds). 720p takes over ROCm measure
     # ~200 s/step (20 steps ≈ 67 min + load/decode overhead), so this
     # must stay well above that — but BELOW the video route's proxy

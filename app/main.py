@@ -1693,6 +1693,8 @@ async def _route_video(request: Request):
          "chunks": 1,                   # explicit chunk count (wins over duration)
          "width": 832, "height": 480,   # multiples of 16 (or resolution "480p"/"720p")
          "steps": 20, "cfg": 6.0, "seed": 12345,
+         "lora": "<distill file>",      # OPTIONAL Lightning 4-step fast path
+         "lora_strength": 1.0,          #   (drafts; finals omit this)
          "response_format": "mp4"}      # mp4 (default, binary) | b64_json | json
 
     Any other field is passed through to the backend (the wrapper validates
@@ -1712,6 +1714,12 @@ async def _route_video(request: Request):
     UP to whole chunks (the response's duration_sec is the actual clip
     length — trim in the cut stage). Audio stays in sync across chunk
     boundaries (the backend buckets the audio embedding per chunk).
+
+    SPEED: naming a distill LoRA ("lora": a file inside the backend's
+    loras dir, e.g. the LightX2V rank64, with "steps": 4, "cfg": 1.0)
+    runs the Lightning fast path (~5x fewer steps — drafts). The DEFAULT
+    request has no LoRA and runs the full quality path; never add the
+    LoRA implicitly.
     """
     registry: Registry = request.app.state.registry
     manager: RoleServerManager = request.app.state.video_manager

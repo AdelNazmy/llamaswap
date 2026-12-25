@@ -1718,6 +1718,16 @@ curl -s localhost:11440/v1/video/generations \
   -d "{\"image\": \"$IMAGE_B64\", \"audio\": \"$AUDIO_B64\", \"duration\": 5, \"response_format\": \"json\"}" | jq 'del(.video)'
 # -> {width, height, fps: 16, frames, duration_sec, seed, chunks,
 #     chunk_length, steps, cfg, elapsed_sec, model}
+
+# FAST DRAFTS: the optional Lightning 4-step distill LoRA (installed via
+# ./scripts/download-models.sh s2v-lora-rank64). Per-request opt-in only —
+# the default path never touches it (finals keep the full 20 steps).
+# Note: the LoRA was not trained for S2V upstream; expect motion/quality
+# loss — previews and pacing checks, then re-render keepers in full quality.
+curl -s localhost:11440/v1/video/generations \
+  -H 'Content-Type: application/json' \
+  -d "{\"model\": \"wan-s2v-14b\", \"image\": \"$IMAGE_B64\", \"audio\": \"$AUDIO_B64\", \"duration\": 5, \"resolution\": \"720p\", \"lora\": \"lightx2v_I2V_14B_480p_cfg_step_distill_rank64_bf16.safetensors\", \"lora_strength\": 1.0, \"steps\": 4, \"cfg\": 1.0}" \
+  -o draft.mp4
 ```
 
 **Ollama compatibility notes.** Any client that speaks the Ollama API should

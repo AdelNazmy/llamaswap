@@ -52,6 +52,13 @@
 #            model.safetensors file is read, no HF config jsons needed)
 #   s2v-workflow   QuantStack reference workflow json (small; the graph the
 #            wrapper reproduces — keep for documentation, not required)
+#   s2v-lora-rank64 / s2v-lora-rank128
+#            LightX2V cfg-step distill LoRAs (738 MB / 1.5 GB, bf16) for the
+#            optional Lightning 4-step fast path on Wan2.2-S2V — request
+#            {"lora": "<file>", "steps": 4, "cfg": 1.0} on /v1/video/
+#            generations. NOT trained for S2V upstream: expect motion/
+#            quality loss (ComfyUI docs) — drafts only, finals stay 20-step.
+#            (hf.co/Comfy-Org/Wan-Animate-2 and hf.co/Kijai/WanVideo_comfy)
 #            (Wan2.2-S2V weights from hf.co/QuantStack/Wan2.2-S2V-14B-GGUF,
 #            hf.co/city96/umt5-xxl-encoder-gguf, hf.co/Comfy-Org and
 #            hf.co/Wan-AI — NOT in the default set: they are 15+ GB and the
@@ -120,6 +127,8 @@ s2v-umt5|https://huggingface.co/city96/umt5-xxl-encoder-gguf/resolve/main/umt5-x
 s2v-vae|https://huggingface.co/Comfy-Org/Wan_2.1_ComfyUI_repackaged/resolve/main/split_files/vae/wan_2.1_vae.safetensors|Wan2.1-common/wan_2.1_vae.safetensors
 s2v-wav2vec2|https://huggingface.co/Wan-AI/Wan2.2-S2V-14B/resolve/main/wav2vec2-large-xlsr-53-english/model.safetensors|wav2vec2-large-xlsr-53-english/model.safetensors
 s2v-workflow|https://huggingface.co/QuantStack/Wan2.2-S2V-14B-GGUF/resolve/main/workflow/QuantStack%20-%20Wan2.2%20S2V%20%28GGUF%29.json|Wan2.2-S2V-14B-GGUF/workflow/QuantStack - Wan2.2 S2V (GGUF).json
+s2v-lora-rank64|https://huggingface.co/Comfy-Org/Wan-Animate-2/resolve/main/loras/lightx2v_I2V_14B_480p_cfg_step_distill_rank64_bf16.safetensors|Wan2.2-Lightning-Loras/lightx2v_I2V_14B_480p_cfg_step_distill_rank64_bf16.safetensors
+s2v-lora-rank128|https://huggingface.co/Kijai/WanVideo_comfy/resolve/main/Lightx2v/lightx2v_I2V_14B_480p_cfg_step_distill_rank128_bf16.safetensors|Wan2.2-Lightning-Loras/lightx2v_I2V_14B_480p_cfg_step_distill_rank128_bf16.safetensors
 yue2-3b|https://huggingface.co/audio-cpp/Yue2-3B-GGUF/resolve/main/yue2-3b-q8_0.gguf|Yue2-3B-GGUF/yue2-3b-q8_0.gguf
 yue2-3b-bf16|https://huggingface.co/audio-cpp/Yue2-3B-GGUF/resolve/main/yue2-3b-bf16.gguf|Yue2-3B-GGUF/yue2-3b-bf16.gguf
 yue2-vae|https://huggingface.co/audio-cpp/Yue2-3B-GGUF/resolve/main/yue2-vae-f16.gguf|Yue2-3B-GGUF/yue2-vae-f16.gguf
@@ -209,7 +218,7 @@ main() {
     for name in "$@"; do
         spec=$(resolve "$name")
         if [ -z "$spec" ]; then
-            echo "  [error] unknown bundle '$name' (known: tts tts-qwen3 asr whisper whisper-multi nemotron_asr supertonic_3 flux-schnell flux-vae flux-clip_l flux-t5xxl qwen-image-2.1-uc qwen-image-2.1-te qwen-image-2.1-vae music3-config music3-cfg-lm music3-cfg-depth music3-cfg-cond music3-cfg-tr music3-cfg-voc music3-tok music3-tok-cfg music3-lm music3-depth music3-cond music3-tr music3-vocoder s2v-q4 s2v-q5 s2v-umt5 s2v-vae s2v-wav2vec2 s2v-workflow yue2-3b yue2-3b-bf16 yue2-vae yue2-ftw yue2-cfg yue2-gen-cfg yue2-tiktoken yue2-vae-cfg ace-xl-config ace-xl-config-py ace-xl-modeling-py ace-xl-index ace-xl-shard1 ace-xl-shard2 ace-xl-shard3 ace-xl-shard4 ace-xl-silence)" >&2
+            echo "  [error] unknown bundle '$name' (known: tts tts-qwen3 asr whisper whisper-multi nemotron_asr supertonic_3 flux-schnell flux-vae flux-clip_l flux-t5xxl qwen-image-2.1-uc qwen-image-2.1-te qwen-image-2.1-vae music3-config music3-cfg-lm music3-cfg-depth music3-cfg-cond music3-cfg-tr music3-cfg-voc music3-tok music3-tok-cfg music3-lm music3-depth music3-cond music3-tr music3-vocoder s2v-q4 s2v-q5 s2v-umt5 s2v-vae s2v-wav2vec2 s2v-workflow s2v-lora-rank64 s2v-lora-rank128 yue2-3b yue2-3b-bf16 yue2-vae yue2-ftw yue2-cfg yue2-gen-cfg yue2-tiktoken yue2-vae-cfg ace-xl-config ace-xl-config-py ace-xl-modeling-py ace-xl-index ace-xl-shard1 ace-xl-shard2 ace-xl-shard3 ace-xl-shard4 ace-xl-silence)" >&2
             rc=1
             continue
         fi
