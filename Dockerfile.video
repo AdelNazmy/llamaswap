@@ -14,28 +14,48 @@
 #   docker build -f Dockerfile.video -t llamaswap-video:local .
 #   docker compose -f docker-compose.video.yml up -d
 #
+# AMD/RDNA4 (R9700) variant — same file, two build args swap the CUDA torch
+# pair for the ROCm one (verified cp314 wheels, ROCm 7.2 matching a 7.2.x
+# host; gfx1201 is in the wheel's target list):
+#   docker build -f Dockerfile.video -t llamaswap-video-r9700:local \
+#     --build-arg TORCH_INDEX_URL=https://download.pytorch.org/whl/rocm7.2 \
+#     --build-arg TORCH_SPEC="torch==2.14.1+rocm7.2 torchvision==0.29.1+rocm7.2" .
+# and run it with /dev/kfd + /dev/dri instead of the NVIDIA reservation
+# (docker-compose.video-r9700.yml; backend/wan-s2v-r9700.yaml sets
+# HIP_VISIBLE_DEVICES).
+#
 # Unlike Dockerfile.image/.audio, NOTHING is compiled or stamped on the
 # host: torch ships prebuilt CUDA 13 wheels (its nvidia-* pip deps bundle
 # the CUDA runtime; only libcuda.so.1 comes from the host driver via
 # nvidia-container-toolkit — the gpu-nvidia overlay), so no CUDA closure
-# staging is needed here.
+# staging is needed here. The ROCm wheels are self-contained the same way.
 
 FROM llamaswap:local
 
 # torch FIRST, pinned: ComfyUI's requirements.txt lists bare torch/
 # torchvision, and pip treats already-satisfied pins as done — without
 # this, torchvision would resolve to 0.29.2, which ships no cp314 wheel
-# yet (source build would fail). The base image is Python 3.14:
+# yet (source build would fail). The base image is Python 3.14. Default
+# (CUDA) pair:
 #   * torch 2.16.0      — cp314 wheel on PyPI, default Linux build = CUDA 13
 #                         (driver 580+ on the host; nvidia-* deps bundle
 #                         cublas/cudnn/etc.)
 #   * torchvision 0.29.1 — latest with a cp314 wheel; requires torch>=2.14
+# ROCm pair (see header): torch 2.14.1+rocm7.2 + torchvision
+# 0.29.1+rocm7.2 from download.pytorch.org/whl/rocm7.2 — the newest
+# cp314 ROCm wheels; 0.29.1 requires torch>=2.14, which 2.14.1 satisfies.
 # The rest of ComfyUI's binary deps all have cp314 or abi3 wheels
 # (av cp312-abi3, tokenizers cp311-abi3, safetensors cp310-abi3,
 # psutil cp36-abi3, numpy/Pillow/scipy/yarl/aiohttp/SQLAlchemy/blake3/
 # sentencepiece cp314; comfy-aimdo/comfy-kitchen/gguf/torchsde/kornia/
 # spandrel are pure; comfy-angle is py3-none-manylinux).
-RUN pip install --no-cache-dir torch==2.16.0 torchvision==0.29.1
+ARG TORCH_INDEX_URL=""
+ARG TORCH_SPEC="torch==2.16.0 torchvision==0.29.1"
+RUN if [ -n "$TORCH_INDEX_URL" ]; then \
+        pip install --no-cache-dir --index-url "$TORCH_INDEX_URL" $TORCH_SPEC; \
+    else \
+        pip install --no-cache-dir $TORCH_SPEC; \
+    fi
 
 # git for the pinned clones below (not in the base image).
 RUN apt-get update \
@@ -76,12 +96,13 @@ RUN mkdir -p /opt/ComfyUI/models/audio_encoders \
         /opt/ComfyUI/input /opt/ComfyUI/output \
         /opt/ComfyUI/user /opt/ComfyUI/temp
 
-# Build-time sanity: every binary dep imports on this Python, and torch's
-# CUDA build is the one we pinned. The real compatibility test (custom-node
+# Build-time sanity: every binary dep imports on this Python, and torch
+# reports the build we pinned (CUDA version for the PyPI wheels, HIP
+# version for the ROCm variant). The real compatibility test (custom-node
 # import + a generated clip) needs the weights and a GPU, so it happens at
 # container boot / the smoke test, not here.
 RUN python -c "import torch, torchvision, av, safetensors, gguf, transformers, tokenizers, psutil, numpy, PIL, scipy, yaml, aiohttp, yarl, sqlalchemy, blake3, sentencepiece; \
-    print('video deps OK — torch', torch.__version__, '(cuda', str(torch.version.cuda) + '), torchvision', torchvision.__version__)"
+    print('video deps OK — torch', torch.__version__, '(cuda', torch.version.cuda, '/ hip', torch.version.hip, '), torchvision', torchvision.__version__)"
 
 # Re-stamp the llamaswap app + backend dirs over the base image's copies:
 # this image adds the "video" role (app/ changes + backend/wan-s2v*.yaml +

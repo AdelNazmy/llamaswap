@@ -1,28 +1,35 @@
 # OPTIONAL video-generation variant: Wan2.2-S2V-14B on the AMD R9700
-# (32 GiB, ROCm) instead of the RTX 4070 Ti SUPER.
+# (32 GiB, ROCm) instead of the RTX 4070 Ti SUPER — the working secondary
+# backend, aimed at 720p takes with Q5_K_M/Q6_K (32 GiB fits them without
+# the CUDA card's weight streaming).
 #
-# Read this first — on THIS deployment the R9700 is deliberately NOT used
-# for video:
+# How to actually run it (docker-compose.video-r9700.yml builds the ROCm
+# image and attaches /dev/kfd + /dev/dri; this yaml is its model config):
+#   docker compose -f docker-compose.video-r9700.yml build
+#   docker compose -f docker-compose.video-r9700.yml up -d
+#   # then request model "wan-s2v-14b-r9700" on that container's port
+#   # (default 11441) — the CUDA container keeps serving wan-s2v-14b.
+#
+# Caveats on THIS deployment:
 #   * the chat LLM (qwen4-35b) lives on the R9700 and fills it
-#     (~34/34 GiB); a video load there would evict it (the guards do that
-#     on gpu_group intersection) — and anything served through it;
-#   * Dockerfile.video installs the CUDA torch build; ROCm needs the ROCm
-#     wheel instead (see below).
-# It exists so a deployment that WANTS video on the R9700 (bigger card,
-# room for Q5_K_M or Q8_0 without streaming) has the shape ready: copy it,
-# rebuild the overlay with the ROCm torch wheel, and drop wan-s2v.yaml.
-#
-# ROCm build swap (Dockerfile.video): replace the CUDA torch install with
-#   pip install torch torchvision --index-url https://download.pytorch.org/whl/rocm7.0
-# (match the host ROCm release; the R9700 is gfx1201/RDNA4). ComfyUI then
-# sees the card through /dev/kfd + /dev/dri (docker-compose.gpu-rocm.yml
-# style devices) instead of the NVIDIA reservation, and HIP_VISIBLE_DEVICES
-# (not CUDA_VISIBLE_DEVICES) pins it.
+#     (~34/34 GiB) — loading video there evicts it (the guards do that on
+#     gpu_group intersection), and with it anything served through it.
+#     Run video on the 4070 Ti (docker-compose.video.yml) by default;
+#     this variant is for when the R9700 is free (or the LLM moves).
+#   * the ROCm image needs the pip ROCm torch pair (Dockerfile.video's
+#     TORCH_INDEX_URL/TORCH_SPEC build args — torch 2.14.1+rocm7.2 +
+#     torchvision 0.29.1+rocm7.2, cp314, matching the host's ROCm 7.2.3;
+#     gfx1201/RDNA4 is in the wheel's target list). The wheels are
+#     self-contained: no host /opt/rocm mount (same lesson as
+#     docker-compose.gpu-rocm.yml).
+#   * HIP_VISIBLE_DEVICES (not CUDA_VISIBLE_DEVICES) pins the card — set
+#     below and in the compose file.
 #
 # VRAM: 32 GiB fits Q5_K_M (~14.0 GiB) or even Q8_0 (~18.3 GiB) with room
-# for the VAE + text-encoder phases without aggressive streaming.
+# for the VAE + text-encoder phases without aggressive streaming — which
+# is what makes 720p (1280x720) realistic here.
 name: wan-s2v-14b-r9700
-description: "Wan2.2-S2V-14B Q4_K_M GGUF on the R9700 (ROCm) — OPTIONAL variant, needs the ROCm torch build"
+description: "Wan2.2-S2V-14B Q5_K_M GGUF on the R9700 (ROCm) — optional 720p-capable variant (docker-compose.video-r9700.yml)"
 role: video
 command:
   binary: /opt/venv/bin/python
@@ -34,7 +41,7 @@ command:
     - "--models-root"
     - "/opt/models"
     - "--unet-gguf"
-    - "Wan2.2-S2V-14B-GGUF/Wan2.2-S2V-14B-Q4_K_M.gguf"
+    - "Wan2.2-S2V-14B-GGUF/Wan2.2-S2V-14B-Q5_K_M.gguf"
     - "--clip-gguf"
     - "umt5-xxl-encoder-gguf/umt5-xxl-encoder-Q5_K_M.gguf"
     - "--vae"

@@ -1226,12 +1226,17 @@ Two deployment notes:
   window: change `Dockerfile`'s `FROM llamaswap:local` to
   `FROM llamaswap-video:local` (or tag `llamaswap-video:local` as
   `llamaswap:local`), then `docker compose build && up -d`.
-- **R9700 variant.** `backend/wan-s2v-r9700.yaml` is a documented shape for
-  running video on the AMD card — but NOT for this deployment (the R9700
-  holds the chat LLM at ~34/34 GiB, and the image carries CUDA torch, not
-  ROCm). Using it means swapping in ROCm torch wheels and attaching
-  `/dev/kfd` + `/dev/dri` instead of the NVIDIA reservation — the file's
-  header spells it out.
+- **R9700 variant (working secondary backend).** `docker-compose.video-r9700.yml`
+  builds the same stack with the ROCm torch pair (`torch 2.14.1+rocm7.2` +
+  `torchvision 0.29.1+rocm7.2` cp314 wheels — `Dockerfile.video`'s
+  `TORCH_INDEX_URL`/`TORCH_SPEC` build args; ROCm 7.2 matches the host's
+  7.2.3, gfx1201/RDNA4 included) and attaches `/dev/kfd` + `/dev/dri`
+  instead of the NVIDIA reservation. It runs as `llamaswap-video-r9700`
+  on port `${LLAMASWAP_VIDEO_R9700_PORT:-11441}` and serves
+  `wan-s2v-14b-r9700` (Q5_K_M, 720p-capable — `backend/wan-s2v-r9700.yaml`).
+  The wheels are self-contained (no host `/opt/rocm` mount). Caveat on this
+  deployment: the chat LLM fills the R9700 (~34/34 GiB), so a video load
+  there evicts it — the 4070 Ti container stays the default.
 
 ### GPU access (per-vendor overlay)
 
