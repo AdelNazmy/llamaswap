@@ -3,11 +3,14 @@
 # video (first frame + speech/song audio in, 16 fps mp4 out) served by
 # backend/wan_s2v_server.py through /v1/video/generations.
 #
-# This is a SEPARATE image + container (docker-compose.video.yml runs it as
-# its own llamaswap replica on LLAMASWAP_VIDEO_PORT, default 11440) so the
-# running llamaswap container is never touched. To enable video inside the
-# MAIN container instead, rebuild it FROM this image during a maintenance
-# window (see README "Enabling video generation in Docker").
+# This is a SEPARATE image + container: docker-compose.video-r9700.yml runs
+# the PRIMARY one (AMD R9700, ROCm wheels via the build args below, kit
+# port ${LLAMASWAP_VIDEO_PORT:-11440}) and docker-compose.video.yml the
+# FALLBACK fast-draft one (NVIDIA, default args, port
+# ${LLAMASWAP_VIDEO_FALLBACK_PORT:-11441}) — so the running llamaswap
+# container is never touched. To enable video inside the MAIN container
+# instead, rebuild it FROM the ROCm image during a maintenance window (see
+# README "Enabling video generation in Docker").
 #
 # Usage:
 #   docker compose build                    # llamaswap:local must exist first
@@ -17,7 +20,7 @@
 # AMD/RDNA4 (R9700) variant — same file, two build args swap the CUDA torch
 # pair for the ROCm one (verified cp314 wheels, ROCm 7.2 matching a 7.2.x
 # host; gfx1201 is in the wheel's target list):
-#   docker build -f Dockerfile.video -t llamaswap-video-r9700:local \
+#   docker build -f Dockerfile.video -t llamaswap-video-rocm:local \
 #     --build-arg TORCH_INDEX_URL=https://download.pytorch.org/whl/rocm7.2 \
 #     --build-arg TORCH_SPEC="torch==2.14.1+rocm7.2 torchvision==0.29.1+rocm7.2" .
 # and run it with /dev/kfd + /dev/dri instead of the NVIDIA reservation

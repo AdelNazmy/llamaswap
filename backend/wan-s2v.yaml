@@ -1,6 +1,14 @@
-# Video-generation model: Wan2.2-S2V-14B (Q4_K_M GGUF) served by ComfyUI +
+# Video-generation model, FALLBACK/FAST-DRAFT config: Wan2.2-S2V-14B
+# (Q4_K_M GGUF) on the RTX 4070 Ti SUPER (16 GiB, CUDA), served by ComfyUI +
 # ComfyUI-GGUF through backend/wan_s2v_server.py — audio-driven lip-sync
 # video (a first frame + speech/song audio in, a 16 fps mp4 out).
+#
+# Per owner decision the PRIMARY video GPU is the R9700 (32 GiB, ROCm,
+# docker-compose.video-r9700.yml + backend/wan-s2v-r9700.yaml, model
+# "wan-s2v-14b"): 720p sung takes at Q5_K_M. This CUDA config is the
+# smaller/faster draft lane (480p Q4_K_M) and the one that runs on NVIDIA
+# hosts. The "-cuda" suffix sorts it after the primary so a request without
+# a model field picks the R9700 backend.
 #
 # NOT an OpenAI surface: video lives on /v1/video/generations, a JSON
 # dialect llamaswap translates to the wrapper's generic POST /v1/tasks/run
@@ -27,14 +35,15 @@
 # across chunk boundaries — the node buckets the audio embedding per chunk).
 #
 # Build the overlay (README "Enabling video generation in Docker"):
-#   docker build -f Dockerfile.video -t llamaswap-video:local .
+#   docker build -f Dockerfile.video -t llamaswap-video-cuda:local .
 #   docker compose -f docker-compose.video.yml up -d
+#   # serve on ${LLAMASWAP_VIDEO_FALLBACK_PORT:-11441}
 #
 # Install the model files (scripts/download-models.sh):
 #   ./scripts/download-models.sh s2v-q4 s2v-umt5 s2v-vae s2v-wav2vec2
 #   # optional higher-quality unet: s2v-q5
-name: wan-s2v-14b
-description: "Wan2.2-S2V-14B Q4_K_M GGUF (ComfyUI + ComfyUI-GGUF) — audio-driven lip-sync video, first frame + speech in, mp4 out"
+name: wan-s2v-14b-cuda
+description: "Wan2.2-S2V-14B Q4_K_M GGUF on the 4070 Ti (CUDA) — audio-driven lip-sync video; fallback/fast-draft lane (480p)"
 role: video
 command:
   binary: /opt/venv/bin/python

@@ -1,19 +1,23 @@
-# Standalone compose for the VIDEO-GENERATION container on the AMD R9700
-# (32 GiB, ROCm): same wan-s2v stack as docker-compose.video.yml, but built
-# with the ROCm torch pair (see Dockerfile.video's header for the exact
-# build args) and attached through /dev/kfd + /dev/dri instead of the
-# NVIDIA reservation. backend/wan-s2v-r9700.yaml (port 8115,
-# HIP_VISIBLE_DEVICES=0) is the model config it serves.
+# Standalone compose for the PRIMARY video-generation container: on the
+# AMD R9700 (32 GiB, ROCm) — the owner-designated primary GPU for video.
+# Same wan-s2v stack as docker-compose.video.yml (the CUDA fallback), but
+# built with the ROCm torch pair (see Dockerfile.video's header for the
+# exact build args) and attached through /dev/kfd + /dev/dri instead of
+# the NVIDIA reservation. backend/wan-s2v-r9700.yaml (model
+# "wan-s2v-14b", port 8115, HIP_VISIBLE_DEVICES=0) is the model config it
+# serves — 720p sung takes at Q5_K_M.
 #
-# This is the OPTIONAL secondary backend — the 4070 Ti container
-# (docker-compose.video.yml) is the default. Notes:
-#   * its own port: ${LLAMASWAP_VIDEO_R9700_PORT:-11441}
-#   * its own container name: llamaswap-video-r9700
-#   * its own image: llamaswap-video-r9700:local (ROCm torch wheels —
-#     NOT interchangeable with the CUDA image inside one container: the
-#     registry lists BOTH wan-s2v*.yaml models everywhere, so request
-#     wan-s2v-14b from the CUDA container and wan-s2v-14b-r9700 from
-#     this one)
+# Kit-facing surface: http://<host>:${LLAMASWAP_VIDEO_PORT:-11440} —
+# request "model": "wan-s2v-14b" or omit the field (this container owns
+# the primary name). The fallback CUDA draft lane is
+# docker-compose.video.yml on ${LLAMASWAP_VIDEO_FALLBACK_PORT:-11441}
+# (model "wan-s2v-14b-cuda") — its image is NOT interchangeable: this one
+# carries ROCm wheels, that one CUDA wheels.
+#
+# This is a separate container from the running llamaswap; notes:
+#   * its own container name: llamaswap-video
+#   * its own port: ${LLAMASWAP_VIDEO_PORT:-11440} (never 11434/9090/1234)
+#   * no ./data mount (no SQLite contention with the main instance)
 #   * the ROCm wheels are self-contained (no host /opt/rocm mount — same
 #     lesson as docker-compose.gpu-rocm.yml); only the device nodes come
 #     from the host, and they are 0666, so no group_add is needed.
@@ -21,7 +25,7 @@
 # Usage:
 #   docker compose -f docker-compose.video-r9700.yml build
 #   docker compose -f docker-compose.video-r9700.yml up -d
-#   curl localhost:11441/health
+#   curl localhost:11440/health
 services:
   wan-s2v-r9700:
     build:
@@ -34,14 +38,14 @@ services:
         # satisfies it.
         TORCH_INDEX_URL: "https://download.pytorch.org/whl/rocm7.2"
         TORCH_SPEC: "torch==2.14.1+rocm7.2 torchvision==0.29.1+rocm7.2"
-    image: llamaswap-video-r9700:local
-    container_name: llamaswap-video-r9700
+    image: llamaswap-video-rocm:local
+    container_name: llamaswap-video
     init: true
     restart: unless-stopped
     ports:
       # The container itself listens on 11434 (the inherited llamaswap CMD);
-      # published on the R9700 video port.
-      - ${LLAMASWAP_VIDEO_R9700_PORT:-11441}:11434
+      # published on the kit-facing video port.
+      - ${LLAMASWAP_VIDEO_PORT:-11440}:11434
     environment:
       # Same passthrough convention as docker-compose.video.yml.
       LLAMASWAP_HOST: "${LLAMASWAP_HOST:-0.0.0.0}"

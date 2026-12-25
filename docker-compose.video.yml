@@ -1,12 +1,17 @@
-# Standalone compose for the VIDEO-GENERATION container: a second, isolated
-# llamaswap replica (image llamaswap-video:local, built by Dockerfile.video
-# FROM llamaswap:local) that serves /v1/video/generations — Wan2.2-S2V-14B
-# GGUF lip-sync video via backend/wan_s2v_server.py + ComfyUI.
+# Standalone compose for the FALLBACK/FAST-DRAFT video container: the CUDA
+# build (RTX 4070 Ti SUPER, 16 GiB) of the wan-s2v stack the PRIMARY R9700
+# container runs (docker-compose.video-r9700.yml). Per the owner's decision
+# the R9700 is the primary video GPU (port ${LLAMASWAP_VIDEO_PORT:-11440},
+# model "wan-s2v-14b", Q5_K_M, 720p); THIS one is the draft lane: Q4_K_M at
+# 480p (model "wan-s2v-14b-cuda", backend/wan-s2v.yaml), built by
+# Dockerfile.video FROM llamaswap:local, serving /v1/video/generations.
 #
 # Deliberately SEPARATE from docker-compose.yml: the running llamaswap
 # container is never restarted, recreated, or port-bound by this file.
-#   * its own port: ${LLAMASWAP_VIDEO_PORT:-11440} (main uses 11434/9090/1234)
-#   * its own container name: llamaswap-video
+#   * its own port: ${LLAMASWAP_VIDEO_FALLBACK_PORT:-11441}
+#     (the main stack uses 11434/9090/1234)
+#   * its own container name: llamaswap-video-cuda (the R9700 primary owns
+#     the plain "llamaswap-video" name and the kit-facing port)
 #   * NO ./data mount (the token SQLite stays container-local here, so it
 #     can never contend with the main instance's data/llamaswap_tokens.db)
 #   * build llamaswap:local FIRST (docker compose build on docker-compose.yml
@@ -15,27 +20,29 @@
 # Usage:
 #   docker compose -f docker-compose.video.yml build
 #   docker compose -f docker-compose.video.yml up -d
-#   curl localhost:11440/health
+#   curl localhost:11441/health
 #
-# The film kit (or any client) then points at http://<host>:11440 — see the
-# README "/v1/video/generations" section for the request/response contract.
+# The film kit (or any client) then points at the PRIMARY container —
+# docker-compose.video-r9700.yml on ${LLAMASWAP_VIDEO_PORT:-11440} —
+# see the README "/v1/video/generations" section for the contract.
 #
 # To enable video INSIDE the main container instead (one process, shared
-# guards), rebuild llamaswap:local FROM llamaswap-video:local during a
+# guards), rebuild llamaswap:local FROM llamaswap-video-rocm:local during a
 # maintenance window — README "Enabling video generation in Docker".
 services:
   wan-s2v:
     build:
       context: .
       dockerfile: Dockerfile.video
-    image: llamaswap-video:local
-    container_name: llamaswap-video
+    image: llamaswap-video-cuda:local
+    container_name: llamaswap-video-cuda
     init: true
     restart: unless-stopped
     ports:
       # The container itself listens on 11434 (the inherited llamaswap CMD);
-      # published on the video port so the main instance's ports stay free.
-      - ${LLAMASWAP_VIDEO_PORT:-11440}:11434
+      # published on the FALLBACK video port so the primary's kit-facing
+      # port (${LLAMASWAP_VIDEO_PORT:-11440}) stays free.
+      - ${LLAMASWAP_VIDEO_FALLBACK_PORT:-11441}:11434
     environment:
       # Same ${VAR:-default} passthrough convention as docker-compose.yml —
       # a .env file (or shell env) can override any of them. Defaults mirror

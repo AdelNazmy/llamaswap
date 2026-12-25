@@ -389,9 +389,11 @@ llamaswap/
 │   ├── flux-schnell.yaml     # image: FLUX.1-schnell via sd-server (role: image)
 │   ├── qwen-image-2.1-uc.yaml# image: Qwen-Image 2.1 Uncensored via sd-server (role: image)
 │   ├── minimax-music3.yaml   # music: MiniMax Music 3 via audio.cpp (role: music)
-│   ├── wan-s2v.yaml          # video: Wan2.2-S2V-14B via ComfyUI (role: video; optional)
+│   ├── wan-s2v.yaml          # video: Wan2.2-S2V-14B Q4_K_M via ComfyUI on the
+│   │                         #   4070 Ti (role: video; CUDA fallback/draft lane)
 │   ├── wan_s2v_server.py     # video wrapper: FastAPI in front of a ComfyUI child
-│   └── wan-s2v-r9700.yaml    # optional R9700 variant of wan-s2v.yaml (ROCm build)
+│   └── wan-s2v-r9700.yaml    # video PRIMARY: same model on the R9700 (ROCm),
+│                             #   Q5_K_M, 720p — via docker-compose.video-r9700.yml
 ├── app/
 │   ├── config.py             # settings (env prefix LLAMASWAP_)
 │   ├── registry.py           # YAML → validated ModelConfig objects
@@ -1155,41 +1157,58 @@ as stopped in `/health`. Delete the image YAML to hide it from `/v1/models`.
 Video generation (Wan2.2-S2V-14B GGUF lip-sync: a first frame + driving
 speech/song audio in, a 16 fps mp4 out) is the one role that does NOT fit
 the host-built-binary pattern — its engine is ComfyUI + ComfyUI-GGUF +
-PyTorch, all pip-installed. So it ships as a **separate image + container**:
-`Dockerfile.video` builds `llamaswap-video:local` FROM `llamaswap:local`
-(installs CUDA torch 2.16.0 + torchvision 0.29.1 — the cp314-pinned pair —
-then ComfyUI v0.50.0 and the GGUF custom nodes, then re-copies `app/` +
-`backend/` so the video-role code is baked in), and
-`docker-compose.video.yml` runs it as a second, isolated llamaswap replica:
+PyTorch, all pip-installed. So it ships as **separate image(s) +
+container(s)**: `Dockerfile.video` builds a video image FROM `llamaswap:local`
+(installs a pinned torch + torchvision pair, then ComfyUI v0.50.0 and the
+GGUF custom nodes, then re-copies `app/` + `backend/` so the video-role
+code is baked in). Two flavors exist, selected by build args:
 
-- its own port — `${LLAMASWAP_VIDEO_PORT:-11440}` (never 11434/9090/1234),
-- its own container name (`llamaswap-video`), no `./data` mount (no SQLite
-  contention with the main instance), `/opt/models` read-only,
-  `./backend` mounted for live YAML/wrapper edits,
-- an NVIDIA GPU reservation + `NVIDIA_DRIVER_CAPABILITIES=compute,utility`
-  (the RTX 4070 Ti SUPER; `backend/wan-s2v.yaml` pins
-  `CUDA_VISIBLE_DEVICES=0`),
-- `LLAMASWAP_IDLE_UNLOAD_VIDEO_SECONDS=14400` by default (a video reload is
-  a ComfyUI boot + a ~13 GiB GGUF re-read, not a 300 s eviction).
+- **PRIMARY (R9700, 32 GiB ROCm)** — `docker-compose.video-r9700.yml`
+  builds `llamaswap-video-rocm:local` with
+  `TORCH_INDEX_URL=https://download.pytorch.org/whl/rocm7.2` and
+  `TORCH_SPEC="torch==2.14.1+rocm7.2 torchvision==0.29.1+rocm7.2"` (cp314
+  wheels; ROCm 7.2 matches the host's 7.2.3, gfx1201/RDNA4 included), runs
+  container `llamaswap-video` on the kit-facing port
+  `${LLAMASWAP_VIDEO_PORT:-11440}`, attaches `/dev/kfd` + `/dev/dri` (the
+  wheels are self-contained — never mount the host's `/opt/rocm`), and
+  serves model `wan-s2v-14b` (`backend/wan-s2v-r9700.yaml`, Q5_K_M,
+  720p-capable — a request without a `model` field lands here).
+- **FALLBACK / fast drafts (4070 Ti SUPER, 16 GiB CUDA)** —
+  `docker-compose.video.yml` builds `llamaswap-video-cuda:local` with the
+  default args (`torch==2.16.0 torchvision==0.29.1` — the cp314 pair; the
+  nvidia-* pip deps bundle the CUDA runtime, only libcuda.so.1 comes from
+  the host driver), runs container `llamaswap-video-cuda` on
+  `${LLAMASWAP_VIDEO_FALLBACK_PORT:-11441}` with an NVIDIA GPU reservation,
+  and serves model `wan-s2v-14b-cuda` (`backend/wan-s2v.yaml`, Q4_K_M,
+  480p drafts). The `-cuda` name sorts after the primary's, which is what
+  makes the modelless request pick the R9700.
 
-The container serves the full llamaswap API, but its reason to exist is
-`POST /v1/video/generations` (contract below). The wrapper
-`backend/wan_s2v_server.py` manages a ComfyUI child process: at boot it
-converts the HF wav2vec2 audio encoder into ComfyUI's single-file
+Both containers are isolated from the running llamaswap: own port, own
+name, no `./data` mount (no SQLite contention), `/opt/models` read-only,
+`./backend` mounted for live YAML/wrapper edits,
+`LLAMASWAP_IDLE_UNLOAD_VIDEO_SECONDS=14400` by default (a video reload is
+a ComfyUI boot + a multi-GiB GGUF re-read, not a 300 s eviction). The
+wrapper `backend/wan_s2v_server.py` manages a ComfyUI child process: at
+boot it converts the HF wav2vec2 audio encoder into ComfyUI's single-file
 `audio_encoders` format and rewrites `extra_model_paths.yaml` to point at
 the GGUF weights; per request it builds the official Wan2.2-S2V graph
-(chunked: 77-frame chunks at 16 fps, ≥ 73 required, so the shortest take is
-~5.0 s and a `duration` rounds UP to whole chunks), streams the prompt, and
-returns the mp4.
+(chunked: 77-frame chunks at 16 fps, ≥ 73 required, so the shortest take
+is one chunk = 5.0 s and a `duration` rounds to whole chunks), streams the
+prompt, and returns the mp4.
 
 ```bash
-# weights first (~18 GB: Q4 GGUF + umt5 encoder + VAE + wav2vec2)
-./scripts/download-models.sh s2v-q4 s2v-umt5 s2v-vae s2v-wav2vec2
+# weights first (~18 GB: GGUF + umt5 encoder + VAE + wav2vec2; add s2v-q5
+# for the R9700 primary's Q5_K_M — ~30 GB total)
+./scripts/download-models.sh s2v-q4 s2v-q5 s2v-umt5 s2v-vae s2v-wav2vec2
 
 # 1. build the base image first (Dockerfile.video starts FROM it)
 docker compose build
 
-# 2. build the video overlay image + start the isolated container
+# 2. primary: R9700 / ROCm container
+docker compose -f docker-compose.video-r9700.yml build
+docker compose -f docker-compose.video-r9700.yml up -d
+
+# 2b. optional fallback: 4070 Ti / CUDA draft container
 docker compose -f docker-compose.video.yml build
 docker compose -f docker-compose.video.yml up -d
 
@@ -1198,17 +1217,17 @@ docker compose -f docker-compose.video.yml up -d
 curl -s localhost:11440/health | jq '{roles: .roles | keys}'
 ```
 
-Quick smoke test (smallest legal take: 77-frame chunk ≈ 4.8 s of audio,
-480p):
+Quick smoke test (smallest legal take: one 77-frame chunk ≈ 5.0 s of
+audio, 480p on the fallback, 720p on the primary):
 
 ```bash
-# any ~5 s speech clip + a portrait first frame; base64 is the safe
+# any ~5 s speech/song clip + a portrait first frame; base64 is the safe
 # encoding — the container only sees /opt/models and its own temp dirs
 AUDIO_B64=$(base64 -w0 speech.wav)
 IMAGE_B64=$(base64 -w0 portrait.png)
 curl -s localhost:11440/v1/video/generations \
   -H 'Content-Type: application/json' \
-  -d "{\"model\": \"wan-s2v-14b\", \"image\": \"$IMAGE_B64\", \"audio\": \"$AUDIO_B64\", \"duration\": 5}" \
+  -d "{\"model\": \"wan-s2v-14b\", \"image\": \"$IMAGE_B64\", \"audio\": \"$AUDIO_B64\", \"duration\": 5, \"resolution\": \"720p\"}" \
   -o take.mp4
 ffprobe -v error -show_entries stream=nb_frames,r_frame_rate -of csv take.mp4
 # expect ~80 frames @ 16 fps for one chunk
@@ -1217,26 +1236,21 @@ ffprobe -v error -show_entries stream=nb_frames,r_frame_rate -of csv take.mp4
 Two deployment notes:
 
 - **The main container is not touched.** It never needs a restart for this
-  feature: `llamaswap-video` is a separate image/container/port. After the
-  main container's NEXT restart it will also list the `wan-s2v*` models in
-  `/v1/models` (it shares the `./backend` mount) — harmless: without
+  feature: the video containers are separate images/containers/ports. After
+  the main container's NEXT restart it will also list the `wan-s2v*` models
+  in `/v1/models` (it shares the `./backend` mount) — harmless: without
   `/opt/ComfyUI` in that image, requesting one fails fast with a clean 503.
   To enable video INSIDE the main container instead (one process, shared
-  VRAM guards), rebuild it FROM the video image during a maintenance
-  window: change `Dockerfile`'s `FROM llamaswap:local` to
-  `FROM llamaswap-video:local` (or tag `llamaswap-video:local` as
-  `llamaswap:local`), then `docker compose build && up -d`.
-- **R9700 variant (working secondary backend).** `docker-compose.video-r9700.yml`
-  builds the same stack with the ROCm torch pair (`torch 2.14.1+rocm7.2` +
-  `torchvision 0.29.1+rocm7.2` cp314 wheels — `Dockerfile.video`'s
-  `TORCH_INDEX_URL`/`TORCH_SPEC` build args; ROCm 7.2 matches the host's
-  7.2.3, gfx1201/RDNA4 included) and attaches `/dev/kfd` + `/dev/dri`
-  instead of the NVIDIA reservation. It runs as `llamaswap-video-r9700`
-  on port `${LLAMASWAP_VIDEO_R9700_PORT:-11441}` and serves
-  `wan-s2v-14b-r9700` (Q5_K_M, 720p-capable — `backend/wan-s2v-r9700.yaml`).
-  The wheels are self-contained (no host `/opt/rocm` mount). Caveat on this
-  deployment: the chat LLM fills the R9700 (~34/34 GiB), so a video load
-  there evicts it — the 4070 Ti container stays the default.
+  VRAM guards), rebuild it FROM the primary video image during a
+  maintenance window: change `Dockerfile`'s `FROM llamaswap:local` to
+  `FROM llamaswap-video-rocm:local` (or tag `llamaswap-video-rocm:local`
+  as `llamaswap:local`), then `docker compose build && up -d`.
+- **Which card serves which model.** Each container lists BOTH
+  `wan-s2v*` configs (shared `./backend` mount), but the images are not
+  interchangeable — the ROCm container can only execute `wan-s2v-14b`
+  (HIP) and the CUDA container only `wan-s2v-14b-cuda`. Point clients at
+  the primary's port 11440 and use `wan-s2v-14b-cuda` + port 11441 only
+  for fast drafts.
 
 ### GPU access (per-vendor overlay)
 

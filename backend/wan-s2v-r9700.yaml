@@ -1,21 +1,25 @@
-# OPTIONAL video-generation variant: Wan2.2-S2V-14B on the AMD R9700
-# (32 GiB, ROCm) instead of the RTX 4070 Ti SUPER — the working secondary
-# backend, aimed at 720p takes with Q5_K_M/Q6_K (32 GiB fits them without
-# the CUDA card's weight streaming).
+# PRIMARY video-generation model: Wan2.2-S2V-14B Q5_K_M GGUF on the AMD
+# R9700 (32 GiB, ROCm) — per owner decision this card is the video
+# backend's primary GPU (32 GiB => 720p sung takes at Q5_K_M without
+# streaming, upgrade path Q6_K); the RTX 4070 Ti (16 GiB, CUDA) is the
+# fallback/fast-draft lane (model "wan-s2v-14b-cuda" in wan-s2v.yaml —
+# that name sorts after this one, so a request without a model field
+# lands HERE, on the primary).
 #
 # How to actually run it (docker-compose.video-r9700.yml builds the ROCm
 # image and attaches /dev/kfd + /dev/dri; this yaml is its model config):
 #   docker compose -f docker-compose.video-r9700.yml build
 #   docker compose -f docker-compose.video-r9700.yml up -d
-#   # then request model "wan-s2v-14b-r9700" on that container's port
-#   # (default 11441) — the CUDA container keeps serving wan-s2v-14b.
+#   # then request model "wan-s2v-14b" (or none) on that container's port
+#   # (${LLAMASWAP_VIDEO_PORT:-11440}) — the CUDA container keeps serving
+#   # wan-s2v-14b-cuda on ${LLAMASWAP_VIDEO_FALLBACK_PORT:-11441}.
 #
 # Caveats on THIS deployment:
 #   * the chat LLM (qwen4-35b) lives on the R9700 and fills it
 #     (~34/34 GiB) — loading video there evicts it (the guards do that on
 #     gpu_group intersection), and with it anything served through it.
-#     Run video on the 4070 Ti (docker-compose.video.yml) by default;
-#     this variant is for when the R9700 is free (or the LLM moves).
+#     The owner has decided that trade is worth it for film work; keep it
+#     in mind when a chat request arrives mid-take.
 #   * the ROCm image needs the pip ROCm torch pair (Dockerfile.video's
 #     TORCH_INDEX_URL/TORCH_SPEC build args — torch 2.14.1+rocm7.2 +
 #     torchvision 0.29.1+rocm7.2, cp314, matching the host's ROCm 7.2.3;
@@ -25,11 +29,12 @@
 #   * HIP_VISIBLE_DEVICES (not CUDA_VISIBLE_DEVICES) pins the card — set
 #     below and in the compose file.
 #
-# VRAM: 32 GiB fits Q5_K_M (~14.0 GiB) or even Q8_0 (~18.3 GiB) with room
-# for the VAE + text-encoder phases without aggressive streaming — which
-# is what makes 720p (1280x720) realistic here.
-name: wan-s2v-14b-r9700
-description: "Wan2.2-S2V-14B Q5_K_M GGUF on the R9700 (ROCm) — optional 720p-capable variant (docker-compose.video-r9700.yml)"
+# VRAM: 32 GiB fits Q5_K_M (~14.0 GiB on disk) or even Q8_0 (~18.3 GiB)
+# with room for the VAE + text-encoder phases without aggressive streaming
+# — which is what makes 720p (1280x720) realistic here. Q6_K (when
+# quantized for S2V) slots in between.
+name: wan-s2v-14b
+description: "Wan2.2-S2V-14B Q5_K_M GGUF on the R9700 (ROCm) — PRIMARY video backend, 720p-capable (docker-compose.video-r9700.yml)"
 role: video
 command:
   binary: /opt/venv/bin/python
