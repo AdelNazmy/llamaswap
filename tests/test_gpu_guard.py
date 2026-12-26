@@ -113,12 +113,20 @@ class FakeRoleManager:
 
 
 class FakeChatManager:
-    """ProcessManager stand-in: current_name() + unload()."""
+    """ProcessManager stand-in: current_name + unload().
+
+    ProcessManager.current_name is a @property (b5417e2), so the fake
+    must expose it as a property too — a method here would make the
+    guards see a truthy bound-method object instead of the resident
+    name, exactly the drift that made these tests fail against the
+    correct production code.
+    """
 
     def __init__(self, name=None):
         self._name = name
         self.unloads = 0
 
+    @property
     def current_name(self):
         return self._name
 
