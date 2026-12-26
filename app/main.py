@@ -124,6 +124,36 @@ ROOT = Path(__file__).resolve().parent.parent
 logger = logging.getLogger("llamaswap")
 
 
+class _QuietAccessFilter(logging.Filter):
+    """Drop the client-poll noise from uvicorn's access log.
+
+    open-webui (and other ollama-style clients) poll /api/tags every few
+    seconds and probe /api/v1/models (a path llamaswap does not serve —
+    it lives on /v1/models), so those two INFO lines drown the docker
+    logs. Every OTHER request line still logs; flip a path to quiet it by
+    adding it to QUIET_PATHS.
+    """
+
+    QUIET_PATHS = ("/api/tags", "/api/v1/models")
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        # uvicorn.access logs '%s - "%s %s HTTP/%s" %d' -> args =
+        # (client_addr, method, path+query, http_version, status).
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 3:
+            method, path = args[1], args[2]
+            if isinstance(path, str) and method == "GET" and \
+                    path.split("?", 1)[0] in self.QUIET_PATHS:
+                return False
+        return True
+
+
+# uvicorn configures its loggers before importing this module, so the
+# filter is installed by the time the first request line can be logged.
+# Importing outside of uvicorn (tests) just creates an inert logger.
+logging.getLogger("uvicorn.access").addFilter(_QuietAccessFilter())
+
+
 class _JsonFormatter(logging.Formatter):
     """One JSON object per log line (LLAMASWAP_LOG_JSON=true)."""
 
