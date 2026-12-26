@@ -1,7 +1,16 @@
-# Video-generation layer: ComfyUI + ComfyUI-GGUF + CUDA torch on top of
+# Video-generation layer: ComfyUI + ComfyUI-GGUF + ROCm torch on top of
 # llamaswap:local, for the "video" role — Wan2.2-S2V-14B GGUF lip-sync
 # video (first frame + speech/song audio in, 16 fps mp4 out) served by
 # backend/wan_s2v_server.py through /v1/video/generations.
+#
+# Owner decision (2026-12-25/26): video runs on the AMD R9700 (32 GiB,
+# ROCm) ONLY — the CUDA video lane on the RTX 4070 Ti is retired (it
+# streamed weights and wedged the card off the bus twice), so this layer
+# DEFAULTS to the ROCm torch pair and the only video role is
+# backend/wan-s2v-r9700.yaml (HIP_VISIBLE_DEVICES + gpu_group r9700). The
+# 4070 Ti stays in service for the CUDA roles that don't use torch:
+# music (audio.cpp), image (sd.cpp), chat/TTS/ASR — the nvidia-* pip deps
+# of a previous CUDA build stay on disk but nothing imports them.
 #
 # This is the FOURTH layer of the ONE main image — deploy.sh builds the
 # chain base -> audio -> image -> video, all landing on the SAME
@@ -11,50 +20,56 @@
 # one container, shared VRAM guards — there are no separate video
 # containers anymore.
 #
-# Usage (normally via ./scripts/deploy.sh, which builds all four layers):
+# Usage (normally via ./scripts/deploy.sh, which builds all four layers
+# and stacks the gpu-rocm overlay when it detects the AMD card — the R9700
+# needs /dev/kfd + /dev/dri from it; the pip ROCm wheels are
+# self-contained, no host /opt/rocm mount):
 #   docker compose -f docker-compose.yml build                    # base
 #   docker compose -f docker-compose.yml -f docker-compose.audio.yml build
 #   docker compose -f docker-compose.yml -f docker-compose.image.yml build
 #   docker compose -f docker-compose.yml -f docker-compose.video.yml build
 #
-# torch ships prebuilt CUDA 13 wheels (its nvidia-* pip deps bundle the
-# CUDA runtime; only libcuda.so.1 comes from the host driver via
-# nvidia-container-toolkit — the gpu-nvidia overlay), so unlike
-# Dockerfile.image/.audio NOTHING is compiled or stamped on the host and
-# no CUDA closure staging is needed here.
+# torch ships prebuilt wheels (its runtime deps bundle the HIP/CUDA
+# userland; only the device nodes / libcuda.so.1 come from the host), so
+# unlike Dockerfile.image/.audio NOTHING is compiled or stamped on the
+# host and no runtime closure staging is needed here.
 #
-# AMD/RDNA4 (R9700) variant — same file, two build args swap the CUDA torch
-# pair for the ROCm one (verified cp314 wheels, ROCm 7.2 matching a 7.2.x
-# host; gfx1201 is in the wheel's target list). Set them via .env or shell
-# (docker-compose.video.yml passes TORCH_INDEX_URL/TORCH_SPEC through):
-#   TORCH_INDEX_URL=https://download.pytorch.org/whl/rocm7.2 \
-#   TORCH_SPEC="torch==2.14.1+rocm7.2 torchvision==0.29.1+rocm7.2" \
+# DEFAULT pair — ROCm 7.2 wheels (download.pytorch.org), verified cp314
+# builds matching a 7.2.x host driver; gfx1201 (RDNA4, the R9700) is in
+# the wheel's target list:
+#   * torch 2.14.1+rocm7.2 + torchvision 0.29.1+rocm7.2
+#     (0.29.1 requires torch>=2.14, which 2.14.1 satisfies).
+# A CUDA variant (only for a rig where video itself runs on an NVIDIA
+# card again) is a two-arg rebuild away — set via .env or shell:
+#   TORCH_INDEX_URL="" \
+#   TORCH_SPEC="torch==2.16.0 torchvision==0.29.1" \
 #     docker compose -f docker-compose.yml -f docker-compose.video.yml build
-# The ROCm wheels are self-contained the same way (run with /dev/kfd +
-# /dev/dri from the gpu-rocm overlay; backend/wan-s2v.yaml then wants
-# HIP_VISIBLE_DEVICES instead of CUDA_VISIBLE_DEVICES).
 
 FROM llamaswap:local
 
 # torch FIRST, pinned: ComfyUI's requirements.txt lists bare torch/
 # torchvision, and pip treats already-satisfied pins as done — without
 # this, torchvision would resolve to 0.29.2, which ships no cp314 wheel
-# yet (source build would fail). The base image is Python 3.14. Default
-# (CUDA) pair:
-#   * torch 2.16.0      — cp314 wheel on PyPI, default Linux build = CUDA 13
-#                         (driver 580+ on the host; nvidia-* deps bundle
-#                         cublas/cudnn/etc.)
-#   * torchvision 0.29.1 — latest with a cp314 wheel; requires torch>=2.14
-# ROCm pair (see header): torch 2.14.1+rocm7.2 + torchvision
-# 0.29.1+rocm7.2 from download.pytorch.org/whl/rocm7.2 — the newest
-# cp314 ROCm wheels; 0.29.1 requires torch>=2.14, which 2.14.1 satisfies.
+# yet (source build would fail). The base image is Python 3.14. DEFAULT
+# (ROCm — the video lane is the R9700, see header) pair:
+#   * torch 2.14.1+rocm7.2 — newest cp314 ROCm wheel (verified on
+#                         download.pytorch.org); ROCm 7.2 matches a 7.2.x
+#                         host driver; gfx1201 (RDNA4) is in the wheel's
+#                         target list. HIP rides as "cuda" in torch's
+#                         device API (torch.cuda + torch.version.hip).
+#   * torchvision 0.29.1+rocm7.2 — latest with a cp314 wheel; requires
+#                         torch>=2.14, which 2.14.1 satisfies.
+# CUDA pair (only for a CUDA video rig, see header): torch 2.16.0 (cp314
+# PyPI wheel, CUDA 13 runtime via its nvidia-* deps, host driver 580+) +
+# torchvision 0.29.1 — installed with TORCH_INDEX_URL="" / the CUDA
+# TORCH_SPEC.
 # The rest of ComfyUI's binary deps all have cp314 or abi3 wheels
 # (av cp312-abi3, tokenizers cp311-abi3, safetensors cp310-abi3,
 # psutil cp36-abi3, numpy/Pillow/scipy/yarl/aiohttp/SQLAlchemy/blake3/
 # sentencepiece cp314; comfy-aimdo/comfy-kitchen/gguf/torchsde/kornia/
 # spandrel are pure; comfy-angle is py3-none-manylinux).
-ARG TORCH_INDEX_URL=""
-ARG TORCH_SPEC="torch==2.16.0 torchvision==0.29.1"
+ARG TORCH_INDEX_URL="https://download.pytorch.org/whl/rocm7.2"
+ARG TORCH_SPEC="torch==2.14.1+rocm7.2 torchvision==0.29.1+rocm7.2"
 # pip flags: the wheels are 0.5–6.2 GB single-connection downloads that
 # regularly stall mid-transfer behind container NAT — --resume-retries
 # (pip >= 25.1) resumes a dead download instead of restarting the layer.
@@ -94,12 +109,15 @@ RUN pip install --no-cache-dir --retries 15 --timeout 120 --resume-retries 10 \
         -r /opt/ComfyUI/requirements.txt \
         -r /opt/ComfyUI/custom_nodes/ComfyUI-GGUF/requirements.txt
 
-# demucs (4.1.0): song-stem separation on the same GPU — splits a generated
-# song into lead vocal + backing (the vocal stem drives the line table and
-# the lip-sync windows). htdemucs wants a few GB of VRAM: run it BETWEEN
-# video takes (wan-s2v peaks ~13.5 GiB of 16). Weights download on first
-# use (~80 MB) into the container's torch cache — set TORCH_HOME to a
-# mounted path (e.g. /opt/models/torch) to keep them across recreation.
+# demucs (4.1.0): song-stem separation on the same GPU (carried from the
+# fe59606 bake — do NOT drop it in rebuilds) — splits a generated song
+# into lead vocal + backing (the vocal stem drives the line table and
+# the lip-sync windows). htdemucs wants a few GB of VRAM; on this image
+# its torch is the ROCm build, so GPU separation runs on the R9700 (its
+# torch.cuda device API maps to HIP) — 32 GiB of headroom, no need to
+# squeeze it between video takes. Weights download on first use (~80 MB)
+# into the container's torch cache — set TORCH_HOME to a mounted path
+# (e.g. /opt/models/torch) to keep them across recreation.
 RUN pip install --no-cache-dir --retries 15 --timeout 120 --resume-retries 10 \
         demucs==4.1.0
 
@@ -115,10 +133,11 @@ RUN mkdir -p /opt/ComfyUI/models/audio_encoders \
         /opt/ComfyUI/user /opt/ComfyUI/temp
 
 # Build-time sanity: every binary dep imports on this Python, and torch
-# reports the build we pinned (CUDA version for the PyPI wheels, HIP
-# version for the ROCm variant). The real compatibility test (custom-node
-# import + a generated clip) needs the weights and a GPU, so it happens at
-# container boot / the smoke test, not here.
+# reports the build we pinned (HIP version for the ROCm wheels — the
+# default, must print a 7.2.x hip; CUDA version for the PyPI variant).
+# The real compatibility test (custom-node import + a generated clip on
+# the R9700) needs the weights and a GPU, so it happens at container
+# boot / the verification take, not here.
 RUN python -c "import torch, torchvision, av, safetensors, gguf, transformers, tokenizers, psutil, numpy, PIL, scipy, yaml, aiohttp, yarl, sqlalchemy, blake3, sentencepiece, demucs; \
     print('video deps OK — torch', torch.__version__, '(cuda', torch.version.cuda, '/ hip', torch.version.hip, '), torchvision', torchvision.__version__)"
 

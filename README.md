@@ -68,7 +68,8 @@ llamaswap (FastAPI)
         ├── whisper-server ASR  (127.0.0.1:8105, on-demand, swappable)
         ├── sd-server image     (127.0.0.1:8109, on-demand, swappable)
         ├── audiocpp_server music (127.0.0.1:8110, on-demand, swappable)
-        └── wan_s2v_server video (127.0.0.1:8111, on-demand — ComfyUI child)
+        └── wan_s2v_server video (127.0.0.1:8115, on-demand — ComfyUI child,
+                                 R9700 ROCm)
 ```
 
 ## The flow, simplified
@@ -96,8 +97,9 @@ Read it left to right:
 7. **VIDEO** = one on-demand video-generation server (Wan2.2-S2V-14B GGUF
    via ComfyUI, `backend/wan_s2v_server.py`) behind
    `/v1/video/generations` — a first frame + driving audio in, lip-synced
-   16 fps mp4 out. Baked into the image's video layer — see "Video
-   generation in Docker".
+   16 fps mp4 out. Baked into the image's video layer (ROCm torch — the
+   lane runs on the R9700; the CUDA video role on the 4070 Ti was retired
+   2026-12-25) — see "Video generation in Docker".
 8. **VRAM guard** — a set of deterministic rules (below) instead of hoping
    the GPU evicts the right thing.
 
@@ -389,9 +391,11 @@ llamaswap/
 │   ├── flux-schnell.yaml     # image: FLUX.1-schnell via sd-server (role: image)
 │   ├── qwen-image-2.1-uc.yaml# image: Qwen-Image 2.1 Uncensored via sd-server (role: image)
 │   ├── minimax-music3.yaml   # music: MiniMax Music 3 via audio.cpp (role: music)
-│   ├── wan-s2v.yaml          # video: Wan2.2-S2V-14B Q4_K_M via ComfyUI on the
-│   │                         #   4070 Ti (role: video; baked into the image by
-│   │                         #   Dockerfile.video + docker-compose.video.yml)
+│   ├── wan-s2v-r9700.yaml    # video: Wan2.2-S2V-14B Q5_K_M via ComfyUI on
+│   │                         #   the R9700 (ROCm) — the ONLY video lane
+│   │                         #   (role: video; baked into the image by
+│   │                         #   Dockerfile.video + docker-compose.video.yml;
+│   │                         #   the CUDA video role was retired 2026-12-25)
 │   └── wan_s2v_server.py     # video wrapper: FastAPI in front of a ComfyUI child
 ├── app/
 │   ├── config.py             # settings (env prefix LLAMASWAP_)
@@ -491,7 +495,7 @@ translated to the backend's `POST /v1/tasks/run`:
 `{"model": "wan-s2v-14b", "image": "<base64|data:URL|path>", "audio": "<base64|data:URL|path>", "duration": 5.0, ...}` —
 first frame + driving speech/song audio in, lip-synced 16 fps mp4 out
 (`response_format`: `mp4` binary by default, or `b64_json`/`json` for the
-backend's metadata JSON). See `backend/wan-s2v.yaml` and the
+backend's metadata JSON). See `backend/wan-s2v-r9700.yaml` and the
 "/v1/video/generations" API section below; the role needs the image's
 video layer (Dockerfile.video + docker-compose.video.yml — torch +
 ComfyUI + GGUF nodes, see "Video generation in Docker").
@@ -1169,26 +1173,33 @@ a ComfyUI boot + a multi-GiB GGUF re-read, not a 300 s eviction). One
 image, one container, shared VRAM guards — the former standalone video
 containers (ports 11440/11441) are retired.
 
-- **DEFAULT (CUDA)** — PyPI wheels (`torch==2.16.0 torchvision==0.29.1`,
-  cp314): the nvidia-* pip deps bundle the CUDA runtime, only
-  `libcuda.so.1` comes from the host driver via nvidia-container-toolkit
-  (the gpu-nvidia overlay). Serves model `wan-s2v-14b`
-  (`backend/wan-s2v.yaml`, Q4_K_M, 480p — 720p works but is ~4.5x slower
-  per step). Measured on the 16 GiB 4070 Ti SUPER (2026-12-25): 43.6
-  s/step at 832×480, ~15 min per 5 s take, VRAM peak ~13.5 GiB, PCIe
-  Gen4 stable end to end.
-- **AMD/RDNA4 (R9700) rebuild** — same file, two build args swap the CUDA
-  torch pair for the ROCm one (verified cp314 wheels, ROCm 7.2 matching a
-  7.2.x host; gfx1201 is in the wheel's target list). Set via .env or
-  shell:
-  TORCH_INDEX_URL=https://download.pytorch.org/whl/rocm7.2
-  TORCH_SPEC="torch==2.14.1+rocm7.2 torchvision==0.29.1+rocm7.2"
-  then adjust `backend/wan-s2v.yaml` (`HIP_VISIBLE_DEVICES`,
-  `gpu_group: r9700`) and run with `/dev/kfd` + `/dev/dri` from the
-  gpu-rocm overlay. Never mount the host's `/opt/rocm` — the wheels are
-  self-contained.
+- **DEFAULT (ROCm, R9700)** — owner decision 2026-12-25: the video lane is
+  the AMD R9700 (32 GiB) ONLY; the CUDA video role on the 4070 Ti was
+  retired (it streamed Q4 weights at 45 s/step and wedged the card off
+  the bus twice). The layer ships the ROCm torch pair by default
+  (`torch==2.14.1+rocm7.2 torchvision==0.29.1+rocm7.2`, cp314 wheels from
+  download.pytorch.org — ROCm 7.2 matching a 7.2.x host, gfx1201/RDNA4 in
+  the wheel's target list; self-contained, never mount the host's
+  `/opt/rocm`) and serves model `wan-s2v-14b` via
+  `backend/wan-s2v-r9700.yaml` (Q5_K_M fully resident,
+  `HIP_VISIBLE_DEVICES` + `gpu_group: r9700`), with `/dev/kfd` +
+  `/dev/dri` from the gpu-rocm overlay. Measured on the R9700
+  (2026-12-25): 480p Lightning drafts ~1 min per 5 s chunk warm (peak
+  27.2 GiB fully resident), 480p quality finals 17.3 min, 720p ~67 min.
+  The 4070 Ti card stays in service for the CUDA roles that don't use
+  torch: music (audio.cpp), image (sd.cpp), chat/TTS/ASR.
+- **CUDA rebuild** (only for a rig where video itself runs on an NVIDIA
+  card again) — same file, two build args swap the ROCm torch pair for
+  the CUDA one; set via .env or shell:
+  TORCH_INDEX_URL=""
+  TORCH_SPEC="torch==2.16.0 torchvision==0.29.1"
+  The nvidia-* pip deps bundle the CUDA runtime, only `libcuda.so.1`
+  comes from the host driver via nvidia-container-toolkit (the
+  gpu-nvidia overlay). For reference, the retired 4070 Ti video lane
+  measured (2026-12-25, Q4_K_M streamed): 43.6 s/step at 832×480, ~15
+  min per 5 s take, VRAM peak ~13.5 GiB.
 - **exl3 conflict** — `Dockerfile.exl3` pins torch 2.9.0+cu128, which the
-  video layer's torch 2.16 cannot coexist with. Build exl3 with
+  video layer's torch 2.14.1 cannot coexist with. Build exl3 with
   `deploy.sh --no-video`; never stack both.
 
 The wrapper `backend/wan_s2v_server.py` manages a ComfyUI child process:
