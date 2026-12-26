@@ -436,17 +436,6 @@ def build_graph(*, req_id: str, unet_name: str, clip_name: str,
                 vae_name: str, encoder_name: str, image_name: str,
                 audio_name: str, prompt: str, negative_prompt: str,
                 width: int, height: int, chunk_length: int, n_chunks: int,
-                steps: int, cfg: float, seed: int) -> dict[str, Any]:
-    """The official Wan2.2-S2V template graph, GGUF loaders, n chunks.
-
-    Node ids are plain strings; the extend chain + first-frame fix follow
-    the comfy.org hub template exactly (batch_index = n_chunks, the
-    template's "Batch sizes" primitive).
-    """
-def build_graph(*, req_id: str, unet_name: str, clip_name: str,
-                vae_name: str, encoder_name: str, image_name: str,
-                audio_name: str, prompt: str, negative_prompt: str,
-                width: int, height: int, chunk_length: int, n_chunks: int,
                 steps: int, cfg: float, seed: int,
                 lora_name: Optional[str] = None,
                 lora_strength: float = 1.0) -> dict[str, Any]:
@@ -514,14 +503,19 @@ def build_graph(*, req_id: str, unet_name: str, clip_name: str,
             "sampler_name": "uni_pc", "scheduler": "simple", "denoise": 1.0,
             "model": model_ref, "positive": [ext_id, 0],
             "negative": [ext_id, 1], "latent_image": [ext_id, 2]}}
-        if k < n_chunks - 1:
-            cat_id = str(60 + k)
-            g[cat_id] = {"class_type": "LatentConcat", "inputs": {
-                "dim": "t", "samples1": [prev_full, 0],
-                "samples2": [ks_id, 0]}}
-            prev_full = cat_id
-        else:
-            prev_full = ks_id  # last chunk: nothing left to concat with
+        # EVERY sampled chunk — the last one included — is appended to the
+        # accumulated latent (the template's extend subgraph ends in exactly
+        # this LatentConcat). The KSampler only ever samples the NEW chunk:
+        # WanSoundImageToVideoExtend returns a fresh zero latent of one
+        # chunk, so dropping this concat for the final chunk would hand the
+        # first-frame fix only that chunk and truncate every multi-chunk
+        # take to ~77 frames (the Dec-25 bug: n=5 decoded 81 frames -> 76
+        # after the batch skip, instead of 401 -> 396).
+        cat_id = str(60 + k)
+        g[cat_id] = {"class_type": "LatentConcat", "inputs": {
+            "dim": "t", "samples1": [prev_full, 0],
+            "samples2": [ks_id, 0]}}
+        prev_full = cat_id
 
     # First-frame fix (template note: "Stupid hack to fix the first frame
     # being overbaked by the VAE, double the first frame and remove it after
