@@ -1,0 +1,76 @@
+# Music-generation model: YuE2 3B (GGUF) via audio.cpp audiocpp_server
+#
+# YuE2 is a lyrics/style-to-music model with symbolic ABC planning, semantic
+# codec generation, NAR acoustic flow synthesis and an Oobleck VAE decode
+# (audio.cpp family `yue2`). Lyrics + style/tags in, a full song out.
+# Upstream GGUF package: hf.co/audio-cpp/Yue2-3B-GGUF (main GGUF default
+# yue2-3b-q8_0.gguf + yue2-vae-f16.gguf + required sidecars/). See
+# /opt/audio.cpp/docs/models/yue2.md.
+#
+# NOT an OpenAI surface: music lives on /v1/audio/music, the small JSON
+# dialect llamaswap translates to audio.cpp's POST /v1/tasks/run (see
+# _route_music in app/main.py). Request shape for THIS family:
+#
+#   {"model": "yue2-3b",
+#    "input":  "<style/tags — also sent as options.style>",
+#    "style":  "<style/tags: genre, mood, instruments, vocal>",  # REQUIRED by the family
+#    "lyrics": "[Verse]\n...\n[Chorus]\n...",                    # optional (empty = instrumental)
+#    "seed": 1234, ...}                                          # other options pass through
+#
+# `input` is the route's required caption and lands in the backend's
+# `text` (YuE2 only reads text as a lyrics fallback); the real style input
+# is the `style` field (options.style) and `lyrics` maps to
+# options.lyrics. Other family options pass through as-is: cot
+# (off|melody|full — default full), stop_after (abc|semantic|audio),
+# abc (external score), guidance_scale, num_inference_steps, seed, and
+# the abc_*/semantic_* sampling knobs (see the family spec).
+#
+# The stamped audiocpp_server build (AUDIOCPP_MODEL_SET=full) includes the
+# yue2 family — no rebuild needed.
+#
+# The `path` is the model DIRECTORY (component package). VRAM: ~6.2 GiB
+# sampled mid-run (audio.cpp YuE2 long-form report) — the lightest music
+# backend here, but still guarded like the others (LLAMASWAP_UNLOAD_ON_MUSIC).
+#
+# Install the model (scripts/download-models.sh):
+#   ./scripts/download-models.sh yue2-3b yue2-vae yue2-cfg yue2-gen-cfg yue2-tiktoken yue2-vae-cfg
+#   # optional components: yue2-3b-bf16 (main at bf16), yue2-ftw
+name: yue2-3b
+description: "YuE2 3B GGUF (audio.cpp yue2 family) — lyrics/style-to-music with ABC planning"
+role: music
+command:
+  binary: /opt/audio.cpp/build/bin/audiocpp_server
+  args:
+    - "--config"
+    - "{config_path}"
+    - "--model-spec-override"
+    - "/opt/audio.cpp/model_specs"
+  config_json:
+    host: "{host}"
+    port: "{port}"
+    # CUDA build on this deployment (--version lists backends cpu,cuda).
+    backend: cuda
+    device: 0
+    threads: 1
+    models:
+      - id: "{name}"
+        family: yue2
+        path: /opt/models/Yue2-3B-GGUF
+        task: gen
+        mode: offline
+        # Song generation runs minutes; audio.cpp's default busy timeout
+        # is only 5 min.
+        busy_timeout_ms: 900000
+  env:
+    CUDA_VISIBLE_DEVICES: "0"
+host: 127.0.0.1
+# Same port as minimax-music3: same role (music), so the RoleServerManager
+# swaps between them per request (the image role shares 8109 the same way).
+port: 8110
+meta:
+  # VRAM guard affinity: runs on the 4070 Ti (CUDA device 0).
+  gpu_group: 4070ti
+  family: yue2
+  capabilities: [music, lyrics, style_control]
+  request_format: json
+  vram_gb: 7

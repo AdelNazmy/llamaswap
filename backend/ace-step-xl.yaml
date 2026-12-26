@@ -1,0 +1,90 @@
+# Music-generation model: ACE-Step 1.5 XL Turbo via audio.cpp audiocpp_server
+#
+# ACE-Step generates and edits music from a prompt + optional lyrics
+# (audio.cpp family `ace_step`, route text2music by default — the family
+# also does complete/lego/extract/cover/repaint edits, selectable via the
+# `route` request option). Upstream transformers snapshot:
+# hf.co/ACE-Step/acestep-v15-xl-turbo (4B DiT, 8-step distilled turbo —
+# guidance_scale is IGNORED by turbo checkpoints, num_inference_steps caps
+# at 8). See /opt/audio.cpp/docs/models/ace_step.md.
+#
+# NOT an OpenAI surface: music lives on /v1/audio/music, the small JSON
+# dialect llamaswap translates to audio.cpp's POST /v1/tasks/run (see
+# _route_music in app/main.py). Request shape for THIS family:
+#
+#   {"model": "ace-step-xl-turbo",
+#    "input":    "<music description/prompt>",
+#    "lyrics":   "[Verse]\n...",        # optional (empty = instrumental)
+#    "duration": 30,                    # optional; -1 lets the planner choose
+#    "seed": 42, "language": "en",      # options pass through
+#    "response_format": "wav"}
+#
+# Everything not consumed by the route (bpm, keyscale, timesignature,
+# language, num_inference_steps, sampler_mode, shift, enable_thinking,
+# lm_* planner knobs, route for the edit tasks, ...) becomes a backend
+# request option (see the ace_step spec for the full list).
+#
+# WEIGHTS: this config points at the transformers safetensors snapshot
+# (4 shards + index + config + modeling .py + silence_latent.pt). The XL
+# snapshots are stored fp32 — WITHOUT the session option below audio.cpp
+# would put 19.9 GiB of native weights on the card; `dit_weight_type=bf16`
+# halves that (~10 GiB) and is the documented setup for a 16 GiB card.
+# The official audio.cpp GGUF package (self-contained single file,
+# hf.co/CaptainArni/audio.cpp-gguf, loads ~2x faster) is an alternative:
+# point `path` at ACE-Step1.5-GGUF/xl-turbo and drop the load/session
+# options. The stamped audiocpp_server build (AUDIOCPP_MODEL_SET=full)
+# includes the ace_step family — no rebuild needed.
+#
+# VRAM: ~10-11 GiB at bf16 + activations (upstream quotes ≥16 GiB with
+# offload for the XL) — same whole-GPU guard treatment as MiniMax Music 3
+# (LLAMASWAP_UNLOAD_ON_MUSIC).
+#
+# Install the model (scripts/download-models.sh):
+#   ./scripts/download-models.sh ace-xl-config ace-xl-config-py ace-xl-modeling-py \
+#       ace-xl-index ace-xl-shard1 ace-xl-shard2 ace-xl-shard3 ace-xl-shard4 ace-xl-silence
+name: ace-step-xl-turbo
+description: "ACE-Step 1.5 XL Turbo (audio.cpp ace_step family) — prompt/lyrics-to-music, 8-step distilled DiT"
+role: music
+command:
+  binary: /opt/audio.cpp/build/bin/audiocpp_server
+  args:
+    - "--config"
+    - "{config_path}"
+    - "--model-spec-override"
+    - "/opt/audio.cpp/model_specs"
+  config_json:
+    host: "{host}"
+    port: "{port}"
+    backend: cuda
+    device: 0
+    threads: 1
+    models:
+      - id: "{name}"
+        family: ace_step
+        path: /opt/models/acestep-v15-xl-turbo
+        task: gen
+        mode: offline
+        # Pin the DiT inside the snapshot (the fp32 XL turbo weights; the
+        # directory name would infer it, but the docs recommend explicit).
+        load_options:
+          ace_step.dit_model_path: "acestep-v15-xl-turbo"
+        # The snapshot stores fp32 — bf16 halves the card footprint
+        # (~10 GiB vs 19.9 GiB native) with the documented quality trade.
+        session_options:
+          ace_step.dit_weight_type: "bf16"
+        # Song generation runs minutes; turbo is fast (8 steps) but a
+        # multi-minute song still exceeds audio.cpp's 5 min default.
+        busy_timeout_ms: 900000
+  env:
+    CUDA_VISIBLE_DEVICES: "0"
+host: 127.0.0.1
+# Same port as minimax-music3/yue2: same role (music), so the
+# RoleServerManager swaps between them per request.
+port: 8110
+meta:
+  # VRAM guard affinity: runs on the 4070 Ti (CUDA device 0).
+  gpu_group: 4070ti
+  family: ace_step
+  capabilities: [music, lyrics, style_control, audio_editing]
+  request_format: json
+  vram_gb: 11

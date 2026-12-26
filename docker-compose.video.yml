@@ -1,0 +1,88 @@
+# Compose overlay that bakes the video-generation stack (PyTorch + ComfyUI
+# + ComfyUI-GGUF) INTO the main llamaswap image — the fourth layer of the
+# chain deploy.sh builds:
+#
+#   1. base   Dockerfile          llama.cpp chat/embed + radiance/lucebox
+#   2. audio  Dockerfile.audio    audio.cpp (TTS/ASR/music) + whisper.cpp
+#   3. image  Dockerfile.image    stable-diffusion.cpp (sd-server)
+#   4. video  Dockerfile.video    torch (ROCm wheels) + ComfyUI + GGUF nodes
+#
+# All four land on the SAME image tag (llamaswap:local): each overlay does
+# FROM llamaswap:local and re-tags, so the build order above matters
+# (rebuilding the base silently drops the layers stamped after it — same
+# caveat as audio/image). With this overlay the main container serves
+# /v1/video/generations itself (backend/wan-s2v-r9700.yaml +
+# wan_s2v_server.py, Wan2.2-S2V-14B GGUF lip-sync) — one image, one
+# container, shared VRAM guards; there are no separate video containers.
+#
+# GPU mapping (owner decision 2026-12-25/26): the video lane runs on the
+# AMD R9700 — the ONLY video role (the CUDA video role on the 4070 Ti was
+# retired). That needs the ROCm device nodes in the container: deploy.sh
+# stacks docker-compose.gpu-rocm.yml automatically when it detects the
+# AMD card (dual-vendor rigs get the combined docker-compose.gpu-rocm_cuda.yml
+# so the 4070 Ti keeps serving music/image/chat alongside); direct compose
+# users add it with -f. The role yaml pins the card via HIP_VISIBLE_DEVICES
+# and meta.gpu_group r9700 — the CUDA roles pin the 4070 Ti with
+# CUDA_VISIBLE_DEVICES and gpu_group 4070ti, and the guards arbitrate by
+# group, so both cards work side by side in one container.
+#
+# torch variant: ROCm wheels by DEFAULT (torch==2.14.1+rocm7.2 +
+# torchvision==0.29.1+rocm7.2, cp314, matching a ROCm 7.2.x host —
+# gfx1201/RDNA4 is in the wheel's target list; the wheels are
+# self-contained, only /dev/kfd + /dev/dri come from the host). A CUDA
+# video build (NVIDIA video rig) is a rebuild away — set in .env or shell:
+#   TORCH_INDEX_URL=""
+#   TORCH_SPEC="torch==2.16.0 torchvision==0.29.1"
+#
+# NOTE for the exl3 overlay: Dockerfile.exl3 pins torch 2.9.0+cu128,
+# which this layer's torch 2.14.1 cannot coexist with. Build exl3 WITHOUT
+# this overlay (deploy.sh --no-video) — never stack both.
+#
+# On `up`, the s2v-models-init one-shot service downloads the Wan2.2-S2V
+# weights into the shared /opt/models directory (host dir) before
+# llamaswap starts (~18 GB first run; the script skips existing files).
+# You can also run it manually:
+#   docker compose -f docker-compose.yml -f docker-compose.video.yml run --rm s2v-models-init
+#
+# Usage (normally via ./scripts/deploy.sh, which builds all four layers):
+#   docker compose -f docker-compose.yml -f docker-compose.video.yml build
+#   docker compose -f docker-compose.yml -f docker-compose.video.yml up -d
+services:
+  s2v-models-init:
+    image: alpine:3.20
+    container_name: llamaswap-s2v-models-init
+    init: true
+    restart: "no"
+    environment:
+      MODEL_ROOT: /opt/models
+    volumes:
+      - ./scripts:/scripts:ro
+      - /opt/models:/opt/models # rw: download into the shared model root
+    command:
+      - /bin/sh
+      - -c
+      - "apk add --no-cache curl aria2 >/dev/null 2>&1 && exec sh /scripts/download-models.sh s2v-q5 s2v-umt5 s2v-vae s2v-wav2vec2"
+
+  llamaswap:
+    build:
+      # Replaces the base Dockerfile for THIS build: FROM llamaswap:local,
+      # stamps torch + ComfyUI, re-copies app/ + backend/. The base's
+      # additional_contexts are unused here but preserved by the merge.
+      dockerfile: Dockerfile.video
+      args:
+        # ROCm wheels by DEFAULT — the video lane is the R9700 (owner
+        # decision 2026-12-25). A CUDA video rig overrides both in .env
+        # or shell env (see the header + Dockerfile.video).
+        TORCH_INDEX_URL: "${TORCH_INDEX_URL:-https://download.pytorch.org/whl/rocm7.2}"
+        TORCH_SPEC: "${TORCH_SPEC:-torch==2.14.1+rocm7.2 torchvision==0.29.1+rocm7.2}"
+    depends_on:
+      s2v-models-init:
+        condition: service_completed_successfully
+    environment:
+      # A video reload = a ComfyUI boot + re-reading a ~13 GiB GGUF —
+      # minutes, not seconds — so video gets a 4-hour residency instead of
+      # the 300 s global default.
+      LLAMASWAP_IDLE_UNLOAD_VIDEO_SECONDS: "${LLAMASWAP_IDLE_UNLOAD_VIDEO_SECONDS:-14400}"
+    # ComfyUI/torch inference is single-process; 8 GiB of shared memory
+    # keeps any tensor-board-style IPC off the 64 MiB default.
+    shm_size: "8gb"

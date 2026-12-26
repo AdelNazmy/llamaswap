@@ -1,0 +1,99 @@
+# Video-generation model: Wan2.2-S2V-14B Q5_K_M GGUF on the AMD R9700
+# (32 GiB, ROCm) — THE video lane of the main image. Owner decision
+# (2026-12-25/26): the CUDA video role on the RTX 4070 Ti is RETIRED
+# (backend/wan-s2v.yaml deleted — it streamed Q4 weights at 45 s/step and
+# wedged the card off the bus twice); this ROCm lane is the ONLY video
+# model behind /v1/video/generations, so it owns the plain name and
+# modelless requests land here. The 4070 Ti card stays in service for
+# everything that still needs CUDA: music (minimax-music3, yue2,
+# ace-step), image models (sd.cpp), and the chat/TTS/ASR/embedding roles.
+#
+# The image itself must carry the ROCm torch pair — ComfyUI sees
+# "hip: unavailable" on the CUDA wheels — which is the DEFAULT of the
+# video layer now (Dockerfile.video TORCH_INDEX_URL/TORCH_SPEC, see its
+# header; docker-compose.video.yml passes them through). Run on a rig
+# where deploy.sh stacked docker-compose.gpu-rocm.yml (it attaches
+# /dev/kfd + /dev/dri automatically when it detects an AMD card; the
+# pip ROCm wheels are self-contained, no host /opt/rocm mount).
+#
+# Serving stack: backend/wan_s2v_server.py manages a ComfyUI subprocess
+# (pinned v0.50.0 + ComfyUI-GGUF), converts the bundled HF wav2vec2 audio
+# encoder at boot, and builds the official Wan2.2-S2V template graph
+# (extend chain + first-frame fix) per request. The wrapper manages the
+# graph so multi-chunk takes honor "duration"/"chunks" (a 20 s request
+# rounds UP to whole 77-frame chunks — the response's duration_sec is the
+# real clip length; trim in the cut stage) and logs the resolved chunk
+# count so truncation is impossible to miss. SIGTERM (idle unload) stops
+# both processes and frees the GPU.
+#
+# VRAM: the Q5_K_M diffusion model is ~14.0 GiB on disk, fully resident
+# (no streaming) on the 32 GiB card — measured on this rig (2026-12-25):
+# 480p Lightning drafts ~1 min per 5 s chunk warm, peak 27.2 GiB fully
+# resident; 480p quality finals 17.3 min; 720p ~67 min. The chat LLM
+# (qwen4-35b-a3b-iq6r-ple8) also lives on the R9700 and fills it — loading
+# video evicts it (the gpu_group guards do that on intersection), and with
+# it anything served through it; the owner has accepted that trade for
+# film work. The video VRAM guard unloads same-group residents first.
+#
+# Length: the model samples in chunks of 77 frames (>= 73 required, = 1
+# mod 4) at 16 fps, so the shortest take is one chunk = 5.0 s; longer
+# requests chain WanSoundImageToVideoExtend chunks (audio stays in sync —
+# the node buckets the audio embedding per chunk).
+#
+# Install the model files (deploy.sh checks these automatically; or
+# scripts/download-models.sh):
+#   ./scripts/download-models.sh s2v-q5 s2v-umt5 s2v-vae s2v-wav2vec2
+#   # optional 4-step draft fast path (per-request opt-in): s2v-lora-rank64
+name: wan-s2v-14b
+description: "Wan2.2-S2V-14B Q5_K_M GGUF on the R9700 (ROCm) — the ONLY video lane; 480p Lightning drafts (~1 min/chunk), 720p-capable finals"
+role: video
+command:
+  binary: /opt/venv/bin/python
+  args:
+    - "-u"
+    - "/app/backend/wan_s2v_server.py"
+    - "--comfyui-dir"
+    - "/opt/ComfyUI"
+    - "--models-root"
+    - "/opt/models"
+    - "--unet-gguf"
+    - "Wan2.2-S2V-14B-GGUF/Wan2.2-S2V-14B-Q5_K_M.gguf"
+    - "--clip-gguf"
+    - "umt5-xxl-encoder-gguf/umt5-xxl-encoder-Q5_K_M.gguf"
+    - "--vae"
+    - "Wan2.1-common/wan_2.1_vae.safetensors"
+    - "--audio-encoder"
+    - "wav2vec2-large-xlsr-53-english"
+    # Distill-LoRA directory (published to ComfyUI's 'loras' path at boot):
+    # a request may opt into the 4-step draft fast path with
+    # "lora": "lightx2v_I2V_14B_480p_cfg_step_distill_rank64_bf16.safetensors"
+    # + "lora_strength"; steps 4 + cfg 1 complete the recipe (~1 min per
+    # 5 s chunk warm). Omitted = the untouched 20-step quality path.
+    # Weights: s2v-lora-rank64 (download-models.sh). LoRA names are plain
+    # file names inside this dir — no paths (the wrapper rejects them).
+    - "--loras-dir"
+    - "Wan2.2-Lightning-Loras"
+    # Per-generation budget (seconds). 720p quality takes over ROCm
+    # measure ~200 s/step (20 steps ≈ 67 min + load/decode overhead), so
+    # this must stay well above that — but BELOW the video route's proxy
+    # timeout (app/main.py _VIDEO_UPSTREAM_TIMEOUT = 7200).
+    - "--timeout"
+    - "7000"
+  env:
+    # ROCm device pin (the R9700 is the only AMD card in this container's
+    # view when the gpu-rocm overlay's devices are attached). CUDA roles
+    # in the same container pin the 4070 Ti with CUDA_VISIBLE_DEVICES.
+    HIP_VISIBLE_DEVICES: "0"
+host: 127.0.0.1
+port: 8115
+meta:
+  # VRAM guard affinity: the R9700 — conflicts with the chat LLM resident
+  # there (by design: loading video on the R9700 evicts it) but leaves
+  # everything pinned to the 4070 Ti alone.
+  gpu_group: r9700
+  family: wan2.2-s2v
+  capabilities: [video, lip-sync, audio-driven, image-to-video]
+  request_format: json
+  # Declared footprint for the Q5_K_M mix at 480p (unet + VAE + text
+  # encoder + audio phases fully resident; measured peak 27.2 GiB).
+  vram_gb: 28

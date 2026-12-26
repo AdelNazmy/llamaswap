@@ -24,6 +24,11 @@ to true to start it at boot instead):
     music models per request, and idle-unloads like the other roles;
     proxied through /v1/audio/music (a JSON dialect translated to
     audio.cpp's generic /v1/tasks/run).
+  * ``video`` — a video-generation server (RoleServerManager) that boots
+    on first use (e.g. Wan2.2-S2V-14B GGUF via ComfyUI), swaps between
+    video models per request, and idle-unloads like the other roles;
+    proxied through /v1/video/generations (a JSON dialect translated to
+    the backend's generic /v1/tasks/run, like music).
 
 The OpenAI Responses API (``/v1/responses``) is proxied straight through to
 llama-server's responses route, alongside ``/v1/chat/completions`` and
@@ -53,7 +58,10 @@ before it loads, the chat LLM, TTS/ASR servers, and the embedding server
 are stopped to free the whole GPU (see Settings.unload_on_image); before
 any chat request the image server is stopped
 (Settings.unload_image_on_llm); and any TTS/ASR request stops the image
-server too (Settings.unload_image_on_audio).
+server too (Settings.unload_image_on_audio). Video generation (Wan2.2-S2V
+via ComfyUI, ~14 GiB peak) joins the same guard family:
+Settings.unload_on_video / unload_video_on_llm / unload_video_on_audio /
+unload_image_on_video, and /v1/video/generations is its endpoint.
 
 Every unload guard is GPU-affinity aware: a resident server is only
 stopped when its model declares a ``meta.gpu_group`` (backend/*.yaml)
@@ -114,6 +122,36 @@ from .tool_reconcile import StreamReconciler, apply_reconcile, declared_tool_nam
 
 ROOT = Path(__file__).resolve().parent.parent
 logger = logging.getLogger("llamaswap")
+
+
+class _QuietAccessFilter(logging.Filter):
+    """Drop the client-poll noise from uvicorn's access log.
+
+    open-webui (and other ollama-style clients) poll /api/tags every few
+    seconds and probe /api/v1/models (a path llamaswap does not serve —
+    it lives on /v1/models), so those two INFO lines drown the docker
+    logs. Every OTHER request line still logs; flip a path to quiet it by
+    adding it to QUIET_PATHS.
+    """
+
+    QUIET_PATHS = ("/api/tags", "/api/v1/models")
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        # uvicorn.access logs '%s - "%s %s HTTP/%s" %d' -> args =
+        # (client_addr, method, path+query, http_version, status).
+        args = record.args
+        if isinstance(args, tuple) and len(args) >= 3:
+            method, path = args[1], args[2]
+            if isinstance(path, str) and method == "GET" and \
+                    path.split("?", 1)[0] in self.QUIET_PATHS:
+                return False
+        return True
+
+
+# uvicorn configures its loggers before importing this module, so the
+# filter is installed by the time the first request line can be logged.
+# Importing outside of uvicorn (tests) just creates an inert logger.
+logging.getLogger("uvicorn.access").addFilter(_QuietAccessFilter())
 
 
 class _JsonFormatter(logging.Formatter):
@@ -180,6 +218,10 @@ def _runtime_state(request: Request, entry: dict) -> dict:
             state = st.get("state", "stopped")
     elif role == "music":
         st = request.app.state.music_manager.status()
+        if st.get("model") == name:
+            state = st.get("state", "stopped")
+    elif role == "video":
+        st = request.app.state.video_manager.status()
         if st.get("model") == name:
             state = st.get("state", "stopped")
     entry["state"] = state
@@ -273,6 +315,26 @@ async def lifespan(app: FastAPI):
     )
     app.state.music_manager.configure(app.state.registry.role_configs("music"))
 
+    # Video-generation manager: one on-demand server (swapped among the
+    # model configs of role "video", e.g. Wan2.2-S2V-14B via ComfyUI),
+    # routed through the /v1/video/generations endpoint (translated to the
+    # backend's /v1/tasks/run, like music). Nothing boots here; the first
+    # /v1/video/generations request launches it (see _route_video).
+    video_idle = (
+        settings.idle_unload_video_seconds
+        if settings.idle_unload_video_seconds is not None
+        else settings.idle_unload_seconds
+    )
+    app.state.video_manager = RoleServerManager(
+        "video",
+        startup_timeout=settings.startup_timeout,
+        stop_timeout=settings.stop_timeout,
+        health_interval=settings.health_interval,
+        idle_unload_seconds=video_idle,
+        config_dir=settings.audio_tmp_dir,
+    )
+    app.state.video_manager.configure(app.state.registry.role_configs("video"))
+
     # Dedicated embedding server: boots on first use like the other
     # on-demand servers (chat, TTS/ASR, image); with
     # LLAMASWAP_EMBEDDING_AUTO_START=true it is launched at boot instead
@@ -318,6 +380,7 @@ async def lifespan(app: FastAPI):
             await manager.shutdown()
         await app.state.image_manager.shutdown()
         await app.state.music_manager.shutdown()
+        await app.state.video_manager.shutdown()
         if app.state.embedding_manager is not None:
             await app.state.embedding_manager.shutdown()
         await app.state.manager.shutdown()
@@ -337,7 +400,7 @@ def _health_snapshot(request: Request) -> dict:
         mgr.status().get("state") == "failed"
         for mgr in list(request.app.state.audio_managers.values())
         + [request.app.state.image_manager, request.app.state.music_manager,
-           request.app.state.manager]
+           request.app.state.video_manager, request.app.state.manager]
     ) or bool(registry.degraded)
     return {
         "status": "degraded" if degraded else "ok",
@@ -353,6 +416,7 @@ def _health_snapshot(request: Request) -> dict:
         },
         "image": request.app.state.image_manager.status(),
         "music": request.app.state.music_manager.status(),
+        "video": request.app.state.video_manager.status(),
         "registry": {
             "degraded": registry.degraded,
             "warnings": registry.warnings,
@@ -365,7 +429,12 @@ async def health(request: Request):
     return _health_snapshot(request)
 
 
+# /api/v1/models: some ollama-style clients (open-webui's probe among
+# them) look for the OpenAI listing under /api/v1/ — serve the same
+# payload instead of a 404. The access-log filter in this module keeps
+# the repeated poll line out of the docker logs.
 @app.get("/v1/models")
+@app.get("/api/v1/models")
 async def list_models(request: Request):
     registry: Registry = request.app.state.registry
     data = [
@@ -446,6 +515,8 @@ async def reload_registry(request: Request):
     for role, manager in request.app.state.audio_managers.items():
         manager.configure(registry.role_configs(role))
     request.app.state.image_manager.configure(registry.role_configs("image"))
+    request.app.state.music_manager.configure(registry.role_configs("music"))
+    request.app.state.video_manager.configure(registry.role_configs("video"))
     return {
         "reloaded": True,
         "models": request.app.state.registry.names(),
@@ -463,7 +534,8 @@ async def registry_info(request: Request):
         "models": registry.names(),
         "roles": {
             role: [c.name for c in registry.role_configs(role)]
-            for role in ("llm", "embedding", "tts", "asr", "image", "music")
+            for role in ("llm", "embedding", "tts", "asr", "image", "music",
+                         "video")
             if registry.role_configs(role)
         },
         "smallest_llm": registry.smallest_llm(),
@@ -484,6 +556,7 @@ async def reset(request: Request):
     audio_managers = request.app.state.audio_managers
     image_manager = request.app.state.image_manager
     music_manager = request.app.state.music_manager
+    video_manager = request.app.state.video_manager
     embedding_manager = request.app.state.embedding_manager
 
     await chat_manager.unload()
@@ -491,6 +564,7 @@ async def reset(request: Request):
         await mgr.unload()
     await image_manager.unload()
     await music_manager.unload()
+    await video_manager.unload()
     await image_manager.unload()
     if embedding_manager is not None:
         await embedding_manager.stop()
@@ -526,7 +600,7 @@ def _gpu_conflicts(target: ModelConfig, resident: Optional[ModelConfig]) -> bool
 
 
 def _role_manager(request: Request, role: str):
-    """The manager owning ``role`` (chat/tts/asr/image/music only)."""
+    """The manager owning ``role`` (chat/tts/asr/image/music/video only)."""
     state = request.app.state
     if role == "llm":
         return state.manager
@@ -534,6 +608,8 @@ def _role_manager(request: Request, role: str):
         return state.image_manager
     if role == "music":
         return state.music_manager
+    if role == "video":
+        return state.video_manager
     return state.audio_managers[role]
 
 
@@ -659,10 +735,12 @@ async def _resolve_chat_model(
     # sharing the requested LLM's gpu_group are stopped.
     if settings.unload_audio_on_big_llm and smallest is not None \
             and model != smallest:
-        logger.info("big model '%s' requested; unloading TTS/ASR/music", model)
+        logger.info("big model '%s' requested; unloading TTS/ASR/music/video", model)
         roles = ["tts", "asr"]
         if settings.unload_on_music:
             roles.append("music")
+        if settings.unload_on_video:
+            roles.append("video")
         await asyncio.gather(*_conflicting_unloads(request, cfg, roles))
     # Image generation is the heaviest workload: stop the image server
     # before any chat request so the LLM fits (disable via
@@ -676,6 +754,13 @@ async def _resolve_chat_model(
     # same GPU as the requested LLM.
     if settings.unload_music_on_llm:
         await asyncio.gather(*_conflicting_unloads(request, cfg, ["music"]))
+    # Video generation is the heaviest workload of all (Wan2.2-S2V peaks
+    # around 14 GiB with ComfyUI's streaming weights): stop the video
+    # server before any chat request (disable via
+    # LLAMASWAP_UNLOAD_VIDEO_ON_LLM=false). Only when it sits on the same
+    # GPU as the requested LLM.
+    if settings.unload_video_on_llm:
+        await asyncio.gather(*_conflicting_unloads(request, cfg, ["video"]))
     # VRAM guard: while BOTH audio roles are loaded, only the smallest
     # chat LLM may be served (TTS + ASR + a big LLM may not fit on one
     # GPU). The requested model is transparently substituted and the swap
@@ -1137,17 +1222,21 @@ async def _route_audio(
                     "server_error",
                 )
                 return JSONResponse(status_code=status, content=payload)
-    # VRAM guard for image/music: a TTS/ASR request stops the image and
-    # music servers first so audio never stacks on top of a diffusion
-    # model (FLUX etc. use most of the GPU; disable via
-    # LLAMASWAP_UNLOAD_IMAGE_ON_AUDIO=false) or a music model (MiniMax
+    # VRAM guard for image/music/video: a TTS/ASR request stops the image,
+    # music, and video servers first so audio never stacks on top of a
+    # diffusion model (FLUX etc. use most of the GPU; disable via
+    # LLAMASWAP_UNLOAD_IMAGE_ON_AUDIO=false), a music model (MiniMax
     # Music 3 peaks around 10 GiB; disable via
-    # LLAMASWAP_UNLOAD_MUSIC_ON_AUDIO=false). GPU-aware: only when they
+    # LLAMASWAP_UNLOAD_MUSIC_ON_AUDIO=false), or a video model (Wan2.2-S2V
+    # peaks around 14 GiB; disable via
+    # LLAMASWAP_UNLOAD_VIDEO_ON_AUDIO=false). GPU-aware: only when they
     # share the audio model's gpu_group.
     if request.app.state.settings.unload_image_on_audio:
         await asyncio.gather(*_conflicting_unloads(request, cfg, ["image"]))
     if request.app.state.settings.unload_music_on_audio:
         await asyncio.gather(*_conflicting_unloads(request, cfg, ["music"]))
+    if request.app.state.settings.unload_video_on_audio:
+        await asyncio.gather(*_conflicting_unloads(request, cfg, ["video"]))
     try:
         cfg = await manager.ensure_model(model, registry)
     except RoleServerLoadError as exc:
@@ -1543,6 +1632,8 @@ async def _route_music(request: Request):
         roles = ["llm", "tts", "asr", "embedding"]
         if settings.unload_image_on_music:
             roles.append("image")
+        if settings.unload_on_video:
+            roles.append("video")
         await asyncio.gather(*_conflicting_unloads(request, cfg, roles))
     try:
         cfg = await manager.ensure_model(model, registry)
@@ -1608,6 +1699,175 @@ async def audio_music(request: Request):
     return await _route_music(request)
 
 
+# Video generation runs for minutes (20 steps of a 14B model); the 600 s
+# UPSTREAM_TIMEOUT default would cut a slow take off mid-flight. Measured
+# per-step costs set the floor: 43.9 s/step (480p, Q4 streamed on a 16 GB
+# CUDA card) ≈ 15 min/take, and 200 s/step (720p, Q5 resident on the
+# R9700 over ROCm) ≈ 67 min/take — the wrapper's own per-generation
+# budget (--timeout, yaml-controlled) stays below this so a backend
+# timeout reports as a clean 504 instead of a proxy-side 502.
+_VIDEO_UPSTREAM_TIMEOUT = 7200.0
+
+
+async def _route_video(request: Request):
+    """Route a video-generation request to the on-demand video server.
+
+    Video models (Wan2.2-S2V-14B via ComfyUI, ...) are not an OpenAI
+    surface: they take a first frame + driving audio and return a lip-synced
+    clip, so there is no OpenAI endpoint for them. llamaswap exposes a
+    small JSON dialect at ``/v1/video/generations`` and translates it to the
+    backend's generic ``POST /v1/tasks/run`` (the same task shape audio.cpp
+    uses for music)::
+
+        {"model": "wan-s2v-14b",        # llamaswap registry name (optional)
+         "image": "<path|data:URL|base64>",   # first frame (REQUIRED)
+         "audio": "<path|data:URL|base64>",   # driving speech/song (REQUIRED)
+         "prompt": "...",               # optional scene/action description
+         "negative_prompt": "...",      # optional
+         "duration": 5.0,               # seconds -> chunk count (or "duration_sec")
+         "chunks": 1,                   # explicit chunk count (wins over duration)
+         "width": 832, "height": 480,   # multiples of 16 (or resolution "480p"/"720p")
+         "steps": 20, "cfg": 6.0, "seed": 12345,
+         "lora": "<distill file>",      # OPTIONAL Lightning 4-step fast path
+         "lora_strength": 1.0,          #   (drafts; finals omit this)
+         "response_format": "mp4"}      # mp4 (default, binary) | b64_json | json
+
+    Any other field is passed through to the backend (the wrapper validates
+    and defaults it). The default response is the binary mp4
+    (``video/mp4``); ``b64_json``/``json`` return the backend's JSON
+    ({"video": "<base64>", width, height, fps, frames, duration_sec, seed,
+    chunks, elapsed_sec, ...}); backend errors are relayed unchanged.
+
+    The model field selects which video backend to load; the server boots
+    on first use and idle-unloads like the other on-demand roles. Before a
+    video request the chat LLM, TTS/ASR, embedding, image, and music
+    servers are unloaded so the generator gets the whole GPU
+    (Settings.unload_on_video / unload_image_on_video).
+
+    LENGTH: the model samples in chunks of 77 frames at 16 fps (>= 73
+    required), so the shortest take is ~5.0 s; a duration request is rounded
+    UP to whole chunks (the response's duration_sec is the actual clip
+    length — trim in the cut stage). Audio stays in sync across chunk
+    boundaries (the backend buckets the audio embedding per chunk).
+
+    SPEED: naming a distill LoRA ("lora": a file inside the backend's
+    loras dir, e.g. the LightX2V rank64, with "steps": 4, "cfg": 1.0)
+    runs the Lightning fast path (~5x fewer steps — drafts). The DEFAULT
+    request has no LoRA and runs the full quality path; never add the
+    LoRA implicitly.
+    """
+    registry: Registry = request.app.state.registry
+    manager: RoleServerManager = request.app.state.video_manager
+    settings: Settings = request.app.state.settings
+    body = await request.body()
+    content_type = request.headers.get("content-type", "")
+    try:
+        model = extract_model(body, content_type)
+    except Exception:  # noqa: BLE001
+        model = None
+    if model is None:
+        configs = registry.role_configs("video")
+        if not configs:
+            status, payload = _error(
+                404, "no video model configured", "server_error"
+            )
+            return JSONResponse(status_code=status, content=payload)
+        model = configs[0].name
+    try:
+        cfg = registry.get(model)
+    except UnknownModelError as exc:
+        status, payload = _error(
+            404, f"model '{exc.name}' not found; available: {', '.join(exc.known)}"
+        )
+        return JSONResponse(status_code=status, content=payload)
+    if cfg.role != "video":
+        status, payload = _error(
+            400, f"model '{model}' is not a video model (role: {cfg.role})"
+        )
+        return JSONResponse(status_code=status, content=payload)
+
+    try:
+        obj = json.loads(body)
+    except (ValueError, TypeError):
+        obj = None
+    if not isinstance(obj, dict):
+        status, payload = _error(400, "video request body must be a JSON object")
+        return JSONResponse(status_code=status, content=payload)
+    # Validate the media HERE — before the VRAM guard tears down the
+    # resident servers and before the minutes-long generation. The film kit
+    # should send base64/data URLs: the container only sees /opt/models and
+    # its own staging dirs, so host paths mostly won't resolve.
+    for field in ("image", "audio"):
+        value = obj.get(field)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            status, payload = _error(
+                400,
+                f"video request needs '{field}' (a file path visible inside "
+                "the container, a data: URL, or base64 — the film kit should "
+                "send base64)",
+            )
+            return JSONResponse(status_code=status, content=payload)
+
+    # VRAM guard: a video model wants most of the GPU, so stop the chat
+    # LLM, TTS/ASR, the embedding server, the image server, and the music
+    # server first — but only those sharing the video model's gpu_group
+    # (e.g. an R9700-pinned video model leaves a 4070 Ti chat LLM alone).
+    # Disable via LLAMASWAP_UNLOAD_ON_VIDEO / LLAMASWAP_UNLOAD_IMAGE_ON_VIDEO.
+    if settings.unload_on_video:
+        roles = ["llm", "tts", "asr", "embedding"]
+        if settings.unload_image_on_video:
+            roles.append("image")
+        if settings.unload_on_music:
+            roles.append("music")
+        await asyncio.gather(*_conflicting_unloads(request, cfg, roles))
+    try:
+        cfg = await manager.ensure_model(model, registry)
+    except RoleServerLoadError as exc:
+        status, payload = _error(
+            503, f"failed to load video model '{model}': {exc}",
+            "server_error",
+        )
+        return JSONResponse(status_code=status, content=payload)
+    except UnknownModelError as exc:
+        status, payload = _error(
+            404, f"model '{exc.name}' not found; available: {', '.join(exc.known)}"
+        )
+        return JSONResponse(status_code=status, content=payload)
+
+    _apply_pin(request, manager)
+    headers = _fwd_headers(request)
+
+    response_format = str(obj.get("response_format") or "mp4").strip().lower()
+    request_obj = {
+        k: v for k, v in obj.items() if k not in ("model", "response_format")
+    }
+    upstream = json.dumps({"model": model, "request": request_obj}).encode()
+
+    status, data = await proxy_json(
+        cfg.port, cfg.host, "/v1/tasks/run", upstream, model, headers,
+        timeout=_VIDEO_UPSTREAM_TIMEOUT,
+    )
+    if status != 200:
+        if isinstance(data, dict):
+            return JSONResponse(status_code=status, content=data)
+        return JSONResponse(status_code=status, content=_maybe_json(
+            data if isinstance(data, (bytes, bytearray)) else data.encode()
+        ))
+    video_b64 = data.get("video") if isinstance(data, dict) else None
+    if not isinstance(video_b64, str) or not video_b64:
+        # No video output (errors, future metadata-only responses): relay.
+        return JSONResponse(status_code=status, content=data)
+    if response_format in ("json", "b64_json"):
+        return JSONResponse(status_code=status, content=data)
+    video = base64.b64decode(video_b64)
+    return Response(content=video, media_type="video/mp4")
+
+
+@app.post("/v1/video/generations")
+async def video_generations(request: Request):
+    return await _route_video(request)
+
+
 # ---------------------------------------------------------------------------
 # OpenAI image API (text-to-image / image edit)
 # ---------------------------------------------------------------------------
@@ -1661,6 +1921,8 @@ async def _route_image(request: Request, path: str):
         roles = ["llm", "tts", "asr", "embedding"]
         if settings.unload_on_music:
             roles.append("music")
+        if settings.unload_on_video:
+            roles.append("video")
         await asyncio.gather(*_conflicting_unloads(request, cfg, roles))
     try:
         cfg = await manager.ensure_model(model, registry)
@@ -1851,6 +2113,10 @@ async def api_ps(request: Request):
         add(st.get("model"), st)
 
     st = request.app.state.music_manager.status()
+    if st.get("state") == "ready":
+        add(st.get("model"), st)
+
+    st = request.app.state.video_manager.status()
     if st.get("state") == "ready":
         add(st.get("model"), st)
 
@@ -2226,7 +2492,7 @@ async def get_metrics(request: Request):
         m.status().get("state") == "failed"
         for m in list(request.app.state.audio_managers.values())
         + [request.app.state.image_manager, request.app.state.music_manager,
-           request.app.state.manager]
+           request.app.state.video_manager, request.app.state.manager]
     )
     metrics.set_gauge("llamaswap_status", 1.0 if degraded else 0.0)
     return Response(
@@ -2296,6 +2562,8 @@ async def load_model(model: str, request: Request):
             await request.app.state.image_manager.ensure_model(model, registry)
         elif cfg.role == "music":
             await request.app.state.music_manager.ensure_model(model, registry)
+        elif cfg.role == "video":
+            await request.app.state.video_manager.ensure_model(model, registry)
     except (ModelLoadError, RoleServerLoadError) as exc:
         status, body = _error(
             503, f"failed to load model '{model}': {exc}", "server_error"
@@ -2332,6 +2600,8 @@ async def unload_model(model: str, request: Request):
         await request.app.state.image_manager.unload()
     elif cfg.role == "music":
         await request.app.state.music_manager.unload()
+    elif cfg.role == "video":
+        await request.app.state.video_manager.unload()
     return _health_snapshot(request)
 
 

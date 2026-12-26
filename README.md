@@ -18,7 +18,10 @@ served by an on-demand diffusion server (stable-diffusion.cpp's `sd-server`)
 with switchable backends (FLUX.1-schnell, Qwen-Image 2.1). **Music
 generation** (MiniMax Music 3) is served by `/v1/audio/music`, a small JSON
 dialect translated to audio.cpp's generic generation endpoint (caption +
-lyrics in, WAV song out).
+lyrics in, WAV song out). **Video generation** (Wan2.2-S2V-14B GGUF via
+ComfyUI) is served by `/v1/video/generations`, another small JSON dialect
+(a first-frame image + driving speech/song audio in, lip-synced 16 fps mp4
+out) — see "Video generation in Docker" below.
 
 **The embedding server is on-demand by default** (set
 `LLAMASWAP_EMBEDDING_AUTO_START=true` to boot it at startup and keep it
@@ -34,8 +37,8 @@ the big model fits; while both TTS and ASR are loaded, chat is served by the
 smallest LLM; and while a big chat LLM is loaded, audio requests are
 rejected with `409` (see `LLAMASWAP_UNLOAD_AUDIO_ON_BIG_LLM`,
 `LLAMASWAP_AUDIO_VRAM_GUARD`, `LLAMASWAP_BLOCK_AUDIO_ON_BIG_LLM`). Heavier
-still: the image and music servers evict everyone, and yield to every
-other workload in turn.
+still: the image, music, and video servers evict everyone, and yield to
+every other workload in turn.
 
 ## How it works
 
@@ -44,6 +47,7 @@ OpenAI client (port 11434)
         │  /v1/chat/completions, /v1/embeddings,
         │  /v1/audio/speech(+ /stream), /v1/audio/transcriptions(+ /stream),
         │  /v1/audio/music, /v1/images/generations, /v1/images/edits, /v1/models,
+        │  /v1/video/generations,
         │  /v1/responses, /v1/messages, /v1/rerank,
         │  /completion, /tokenize, /detokenize, /apply-template, /infill,
         │  /props, /slots[/{id}], /lora-adapters (llama.cpp native)
@@ -55,6 +59,7 @@ llamaswap (FastAPI)
   • audio managers        ← on-demand per-role TTS/ASR servers (t+r)
   • image manager         ← on-demand per-role image server
   • music manager         ← on-demand per-role music server
+  • video manager         ← on-demand per-role video server
         │  HTTP (streaming pass-through / binary pass-through)
         ├── llama-server chat   (127.0.0.1:8101, on-demand + idle unload)
         ├── llama-server embed (127.0.0.1:8102, persistent)
@@ -62,7 +67,9 @@ llamaswap (FastAPI)
         ├── audiocpp_server ASR (127.0.0.1:8104+, on-demand, swappable)
         ├── whisper-server ASR  (127.0.0.1:8105, on-demand, swappable)
         ├── sd-server image     (127.0.0.1:8109, on-demand, swappable)
-        └── audiocpp_server music (127.0.0.1:8110, on-demand, swappable)
+        ├── audiocpp_server music (127.0.0.1:8110, on-demand, swappable)
+        └── wan_s2v_server video (127.0.0.1:8115, on-demand — ComfyUI child,
+                                 R9700 ROCm)
 ```
 
 ## The flow, simplified
@@ -87,22 +94,30 @@ Read it left to right:
 6. **MUSIC** = one on-demand music-generation server (audio.cpp's
    `minimax_music3` family) behind `/v1/audio/music` — structured caption +
    lyrics in, full-song WAV out.
-7. **VRAM guard** — a set of deterministic rules (below) instead of hoping
+7. **VIDEO** = one on-demand video-generation server (Wan2.2-S2V-14B GGUF
+   via ComfyUI, `backend/wan_s2v_server.py`) behind
+   `/v1/video/generations` — a first frame + driving audio in, lip-synced
+   16 fps mp4 out. Baked into the image's video layer (ROCm torch — the
+   lane runs on the R9700; the CUDA video role on the 4070 Ti was retired
+   2026-12-25) — see "Video generation in Docker".
+8. **VRAM guard** — a set of deterministic rules (below) instead of hoping
    the GPU evicts the right thing.
 
 ### The VRAM guard — complete behavior
 
 **One invariant drives everything, Heaviness decides who loses.**
-The image
-server (FLUX ≈ 12 GB) is the heaviest tenant — it evicts whoever is
-resident when *it* loads, and it is evicted by every *other* request. The
-music server (MiniMax Music 3 ≈ 10 GiB peak) sits just below it with the
-same whole-GPU behavior in both directions. A
+The video
+server (Wan2.2-S2V-14B ≈ 14 GiB peak with ComfyUI's streaming weights) is
+the heaviest tenant — it evicts whoever is resident when *it* loads, and it
+is evicted by every *other* request. The image
+server (FLUX ≈ 12 GB) sits just below it, then the
+music server (MiniMax Music 3 ≈ 10 GiB peak) with the same whole-GPU
+behavior in both directions. A
 "big" chat LLM (anything larger than the smallest weights file, ≈ 7–13 GB)
 evicts audio but is never evicted *by* audio — audio is simply refused
 (`409`) while a big LLM holds the GPU. The embedding server (≈ 0.7 GB) is
 the most persistent: it survives chat/audio swaps and only yields to the
-image or music servers (or a failed big-LLM load).
+image, music, or video servers (or a failed big-LLM load).
 
 **Every eviction above is GPU-affinity aware.** Each backend declares the
 physical card(s) it places VRAM on with `meta.gpu_group` in its YAML
@@ -116,7 +131,7 @@ deployments keep today's semantics and only explicitly disjoint tags ever
 coexist. Labels are free-form per-deployment names (never device indices:
 CUDA 0 and Vulkan 2 may be the same card).
 
-#### The five residents
+#### The six residents
 
 | Tenant    | Manager                   | Lifetime                                                                      |
 | --------- | ------------------------- | ----------------------------------------------------------------------------- |
@@ -125,6 +140,7 @@ CUDA 0 and Vulkan 2 may be the same card).
 | TTS / ASR | `RoleServerManager` ×2 | on-demand per role, idle-unloaded                                             |
 | Image     | `RoleServerManager` ×1 | on-demand, idle-unloaded                                                      |
 | Music     | `RoleServerManager` ×1 | on-demand, idle-unloaded                                                      |
+| Video     | `RoleServerManager` ×1 | on-demand, idle-unloaded (`LLAMASWAP_IDLE_UNLOAD_VIDEO_SECONDS` — a reload reboots ComfyUI + re-reads a ~13 GiB GGUF; the video overlay defaults it to 14400) |
 
 `LLAMASWAP_IDLE_UNLOAD_SECONDS` (default **300**) is the baseline: except
 embedding, every loaded server is shut down after that many seconds with no
@@ -143,15 +159,18 @@ left running, and untagged residents are treated as same-GPU.
 
 **Chat** (`/v1/chat/completions`, `/v1/completions`) — in order:
 
-1. Big LLM requested → stop TTS/ASR/music first (embedding stays up).
-   `unload_audio_on_big_llm` + `unload_on_music` (both true)
+1. Big LLM requested → stop TTS/ASR/music/video first (embedding stays up).
+   `unload_audio_on_big_llm` + `unload_on_music` + `unload_on_video`
+   (all true)
 2. Always unload the image server first (no-op if not loaded).
    `unload_image_on_llm` (true)
 3. Always unload the music server first (no-op if not loaded).
    `unload_music_on_llm` (true)
-4. If TTS *and* ASR are both still resident → serve the smallest LLM
+4. Always unload the video server first (no-op if not loaded).
+   `unload_video_on_llm` (true)
+5. If TTS *and* ASR are both still resident → serve the smallest LLM
    instead of the requested one. `audio_vram_guard` (true)
-5. Load the requested (or substituted) LLM. On load failure while embedding
+6. Load the requested (or substituted) LLM. On load failure while embedding
    is running: stop embedding, retry once, then best-effort relaunch
    embedding in the background.
 
@@ -169,10 +188,12 @@ left running, and untagged residents are treated as same-GPU.
    `unload_image_on_audio` (true)
 3. Unload the music server first (no-op if not loaded).
    `unload_music_on_audio` (true)
-4. Load/swap the requested audio role.
+4. Unload the video server first (no-op if not loaded).
+   `unload_video_on_audio` (true)
+5. Load/swap the requested audio role.
 
 This is the only path that returns `409` — and only against a big chat LLM,
-never against the image or music servers.
+never against the image, music, or video servers.
 
 **Image** (`/v1/images/generations`, `/v1/images/edits`):
 
@@ -180,7 +201,9 @@ never against the image or music servers.
    `unload_on_image` (true)
 2. Stop the music server too.
    `unload_on_music` (true)
-3. Load/swap the image server.
+3. Stop the video server too.
+   `unload_on_video` (true)
+4. Load/swap the image server.
 
 **Music** (`/v1/audio/music`):
 
@@ -188,13 +211,27 @@ never against the image or music servers.
    `unload_on_music` (true)
 2. Stop the image server first as well.
    `unload_image_on_music` (true)
-3. Load/swap the music server.
+3. Stop the video server first as well.
+   `unload_on_video` (true)
+4. Load/swap the music server.
+
+**Video** (`/v1/video/generations`):
+
+1. Stop chat LLM + TTS/ASR + embedding — free the whole GPU.
+   `unload_on_video` (true)
+2. Stop the image server first as well.
+   `unload_image_on_video` (true)
+3. Stop the music server first as well.
+   `unload_on_music` (true)
+4. Load/swap the video server, then generate (minutes per take — the
+   proxy's upstream timeout for this route is 3900 s, not the 600 s
+   default).
 
 **Embedding** (`/v1/embeddings`): served directly by the dedicated server,
 never disturbs anything; if it was evicted it self-heals via
 `ensure_running()`.
 
-#### The ten toggles
+#### The fourteen toggles
 
 | Setting                     | Default  | Meaning                                                                   |
 | --------------------------- | -------- | ------------------------------------------------------------------------- |
@@ -204,10 +241,14 @@ never disturbs anything; if it was evicted it self-heals via
 | `unload_on_image`         | `true` | image load → evict chat + audio + embedding                              |
 | `unload_image_on_llm`     | `true` | chat request → evict image                                               |
 | `unload_image_on_audio`   | `true` | audio request → evict image                                              |
-| `unload_on_music`         | `true` | music load → evict chat + audio + embedding; also evicted by image loads |
+| `unload_on_music`         | `true` | music load → evict chat + audio + embedding; also evicted by image and video loads |
 | `unload_music_on_llm`     | `true` | chat request → evict music                                               |
 | `unload_music_on_audio`   | `true` | audio request → evict music                                              |
 | `unload_image_on_music`   | `true` | music request → evict image                                              |
+| `unload_on_video`         | `true` | video load → evict chat + audio + embedding; also evicted by image and music loads |
+| `unload_video_on_llm`     | `true` | chat request → evict video                                               |
+| `unload_video_on_audio`   | `true` | audio request → evict video                                              |
+| `unload_image_on_video`   | `true` | video request → evict image                                              |
 
 All evictions are scoped to residents sharing the incoming model's
 `meta.gpu_group`; untagged models conflict with everything (see above).
@@ -215,8 +256,8 @@ All evictions are scoped to residents sharing the incoming model's
 #### Embedding server — the special case
 
 The embedding server boots with the proxy and is **never** idle-unloaded. It
-is evicted in exactly three cases — an image or music request frees the
-whole GPU, and a big-LLM load fails and needs the VRAM for a retry — and it
+is evicted in exactly four cases — an image, music, or video request frees
+the whole GPU, and a big-LLM load fails and needs the VRAM for a retry — and it
 self-heals on the next `/v1/embeddings` request (directly) or the next chat
 request (background relaunch).
 
@@ -236,6 +277,10 @@ request (background relaunch).
 - **Music after chat:** the chat LLM, TTS/ASR, embedding, and image servers
   are all stopped; MiniMax Music 3 loads with the whole GPU and generates
   the song. The next chat/image/audio request unloads it again.
+- **Video after chat:** the chat LLM, TTS/ASR, embedding, image, and music
+  servers are all stopped; Wan2.2-S2V loads with the whole GPU and renders
+  the take (minutes). The next chat/image/audio/music request unloads it —
+  otherwise it stays resident for the video overlay's 4-hour idle window.
 - **Music after chat, two GPUs:** the chat LLM lives on the R9700
   (`gpu_group: r9700`) while music targets the 4070 Ti
   (`gpu_group: 4070ti`) — the chat LLM **stays resident** and only the
@@ -293,6 +338,13 @@ refused with `409`.
   stops the music server in turn. Controlled by `LLAMASWAP_UNLOAD_ON_MUSIC`,
   `LLAMASWAP_UNLOAD_MUSIC_ON_LLM`, `LLAMASWAP_UNLOAD_MUSIC_ON_AUDIO`, and
   `LLAMASWAP_UNLOAD_IMAGE_ON_MUSIC` (all default true).
+- **VRAM guard (video direction).** Video generation (Wan2.2-S2V-14B,
+  ≈ 14 GiB peak with ComfyUI's streaming weights) is the heaviest tenant of
+  all: a `/v1/video/generations` request stops chat, TTS/ASR, embedding,
+  image, and music servers first; the next chat/audio/image/music request
+  stops the video server in turn. Controlled by `LLAMASWAP_UNLOAD_ON_VIDEO`,
+  `LLAMASWAP_UNLOAD_VIDEO_ON_LLM`, `LLAMASWAP_UNLOAD_VIDEO_ON_AUDIO`, and
+  `LLAMASWAP_UNLOAD_IMAGE_ON_VIDEO` (all default true).
 - **Streaming TTS/ASR.** Backends configured with audio.cpp's
   `mode: streaming` answer OpenAI-shaped SSE surfaces: `/v1/audio/speech/stream`
   (audio chunks `speech.audio.delta` → `speech.audio.done`) and
@@ -338,13 +390,19 @@ llamaswap/
 │   ├── whisper-asr.yaml      # ASR: Whisper via whisper.cpp (role: asr)
 │   ├── flux-schnell.yaml     # image: FLUX.1-schnell via sd-server (role: image)
 │   ├── qwen-image-2.1-uc.yaml# image: Qwen-Image 2.1 Uncensored via sd-server (role: image)
-│   └── minimax-music3.yaml   # music: MiniMax Music 3 via audio.cpp (role: music)
+│   ├── minimax-music3.yaml   # music: MiniMax Music 3 via audio.cpp (role: music)
+│   ├── wan-s2v-r9700.yaml    # video: Wan2.2-S2V-14B Q5_K_M via ComfyUI on
+│   │                         #   the R9700 (ROCm) — the ONLY video lane
+│   │                         #   (role: video; baked into the image by
+│   │                         #   Dockerfile.video + docker-compose.video.yml;
+│   │                         #   the CUDA video role was retired 2026-12-25)
+│   └── wan_s2v_server.py     # video wrapper: FastAPI in front of a ComfyUI child
 ├── app/
 │   ├── config.py             # settings (env prefix LLAMASWAP_)
 │   ├── registry.py           # YAML → validated ModelConfig objects
 │   ├── process_manager.py    # chat backend lifecycle (llama-server, Strata, ...) + health checks
 │   ├── embedding_manager.py  # persistent embedding llama-server lifecycle
-│   ├── server_manager.py     # on-demand per-role TTS/ASR/image lifecycle + swap + idle unload
+│   ├── server_manager.py     # on-demand per-role TTS/ASR/image/music/video lifecycle + swap + idle unload
 │   ├── proxy.py              # async reverse proxy (stream / raw / multipart)
 │   └── main.py               # FastAPI routes (OpenAI API)
 ├── scripts/
@@ -406,6 +464,7 @@ run concurrently on different cards of a multi-GPU box.
 | `asr`       | RoleServerManager | yes (among asr models)   | `whisper-asr`, `qwen3-asr`, `nemotron-asr` |
 | `image`     | RoleServerManager | yes (among image models) | `flux-schnell`                                 |
 | `music`     | RoleServerManager | yes (among music models) | `minimax-music3`                               |
+| `video`     | RoleServerManager | yes (among video models) | `wan-s2v-14b`                                  |
 
 `role: llm` models are swapped on request by the normal path. A single
 `role: embedding` model runs persistently on its own port (usually `8102`)
@@ -430,6 +489,16 @@ translated to audio.cpp's generic `POST /v1/tasks/run`:
 num_inference_steps, guidance_scale, ...) passes through to the backend
 request. The response is binary audio (`audio/wav` by default; other
 `response_format` codecs are transcoded via ffmpeg like `/v1/audio/speech`).
+
+`role: video` works through `/v1/video/generations`, the same task shape
+translated to the backend's `POST /v1/tasks/run`:
+`{"model": "wan-s2v-14b", "image": "<base64|data:URL|path>", "audio": "<base64|data:URL|path>", "duration": 5.0, ...}` —
+first frame + driving speech/song audio in, lip-synced 16 fps mp4 out
+(`response_format`: `mp4` binary by default, or `b64_json`/`json` for the
+backend's metadata JSON). See `backend/wan-s2v-r9700.yaml` and the
+"/v1/video/generations" API section below; the role needs the image's
+video layer (Dockerfile.video + docker-compose.video.yml — torch +
+ComfyUI + GGUF nodes, see "Video generation in Docker").
 
 `role: image` edits (`/v1/images/edits`) need vision weights for models
 whose text encoder is a GGUF — add `--llm_vision .../mmproj...gguf` to the
@@ -465,7 +534,8 @@ fight over the internal port.
 ## Quick start — from the Docker Hub image (no local build)
 
 The published image already contains the proxy, the llama.cpp / audio.cpp /
-whisper.cpp / sd-server backends, and ffmpeg — nothing is compiled locally.
+whisper.cpp / sd-server backends, the video layer (torch + ComfyUI, for
+`/v1/video/generations`), and ffmpeg — nothing is compiled locally.
 It bases on `ubuntu:26.04` (the deployment host's distro: the host-built
 backend binaries are glibc-2.43-linked and refuse to load on older glibc),
 and ships the ROCm runtime libs the HIP builds load at start — GPU access
@@ -867,6 +937,12 @@ trade-off for zh/en.
 #   qwen-image-2.1-te  Qwen3-VL-8B int8 ConvRot text encoder (~9.35 GB)
 #   qwen-image-2.1-vae Qwen Image 2.1 VAE bf16
 #   music3-*        MiniMax Music 3 component package (config + GGUFs, ~7 GB)
+#   s2v-q4          Wan2.2-S2V-14B Q4_K_M GGUF (~10 GB, video role)
+#   s2v-q5          Wan2.2-S2V-14B Q5_K_M GGUF (~11.7 GB, higher quality)
+#   s2v-umt5        umt5-xxl encoder Q5_K_M GGUF (~6.3 GB, Wan text encoder)
+#   s2v-vae         Wan 2.1 VAE (~250 MB)
+#   s2v-wav2vec2    wav2vec2-large-xlsr-53-english (~1.2 GB, audio encoder)
+#   s2v-workflow    QuantStack reference workflow json (docs only)
 ./scripts/download-models.sh tts tts-qwen3 supertonic_3 asr nemotron_asr whisper
 
 # image generation (FLUX.1-schnell + shared encoders)
@@ -874,6 +950,11 @@ trade-off for zh/en.
 
 # Qwen-Image 2.1 (alternative image backend)
 ./scripts/download-models.sh qwen-image-2.1-uc qwen-image-2.1-te qwen-image-2.1-vae
+
+# video generation (Wan2.2-S2V-14B via ComfyUI; the video layer is baked
+# into the image by Dockerfile.video + docker-compose.video.yml — see
+# "Video generation in Docker" below; deploy.sh checks these automatically)
+./scripts/download-models.sh s2v-q4 s2v-umt5 s2v-vae s2v-wav2vec2
 ```
 
 The binary ends up at `build/bin/audiocpp_server`. The Docker overlay
@@ -1075,6 +1156,117 @@ docker compose -f docker-compose.yml -f docker-compose.audio.yml \
 Without the overlay the `flux-schnell.yaml` model simply fails to spawn
 its (missing) binary — the proxy keeps running and reports the image role
 as stopped in `/health`. Delete the image YAML to hide it from `/v1/models`.
+
+### Video generation in Docker (baked into the image)
+
+Video generation (Wan2.2-S2V-14B GGUF lip-sync: a first frame + driving
+speech/song audio in, a 16 fps mp4 out) is the one role that does NOT fit
+the host-built-binary pattern — its engine is ComfyUI + ComfyUI-GGUF +
+PyTorch, all pip-installed. It ships as the image's FOURTH layer:
+`Dockerfile.video` builds FROM `llamaswap:local` (installs a pinned torch +
+torchvision pair, then ComfyUI v0.50.0 and the GGUF custom nodes, then
+re-copies `app/` + `backend/` so the video-role code is baked in), and
+`docker-compose.video.yml` wires that layer into the main stack: build
+args select the torch pair, `shm_size: 8gb` for ComfyUI, and
+`LLAMASWAP_IDLE_UNLOAD_VIDEO_SECONDS=14400` by default (a video reload is
+a ComfyUI boot + a multi-GiB GGUF re-read, not a 300 s eviction). One
+image, one container, shared VRAM guards — the former standalone video
+containers (ports 11440/11441) are retired.
+
+- **DEFAULT (ROCm, R9700)** — owner decision 2026-12-25: the video lane is
+  the AMD R9700 (32 GiB) ONLY; the CUDA video role on the 4070 Ti was
+  retired (it streamed Q4 weights at 45 s/step and wedged the card off
+  the bus twice). The layer ships the ROCm torch pair by default
+  (`torch==2.14.1+rocm7.2 torchvision==0.29.1+rocm7.2`, cp314 wheels from
+  download.pytorch.org — ROCm 7.2 matching a 7.2.x host, gfx1201/RDNA4 in
+  the wheel's target list; self-contained, never mount the host's
+  `/opt/rocm`) and serves model `wan-s2v-14b` via
+  `backend/wan-s2v-r9700.yaml` (Q5_K_M fully resident,
+  `HIP_VISIBLE_DEVICES` + `gpu_group: r9700`), with `/dev/kfd` +
+  `/dev/dri` from the gpu-rocm overlay. Measured on the R9700
+  (2026-12-25): 480p Lightning drafts ~1 min per 5 s chunk warm (peak
+  27.2 GiB fully resident), 480p quality finals 17.3 min, 720p ~67 min.
+  The 4070 Ti card stays in service for the CUDA roles that don't use
+  torch: music (audio.cpp), image (sd.cpp), chat/TTS/ASR.
+- **CUDA rebuild** (only for a rig where video itself runs on an NVIDIA
+  card again) — same file, two build args swap the ROCm torch pair for
+  the CUDA one; set via .env or shell:
+  TORCH_INDEX_URL=""
+  TORCH_SPEC="torch==2.16.0 torchvision==0.29.1"
+  The nvidia-* pip deps bundle the CUDA runtime, only `libcuda.so.1`
+  comes from the host driver via nvidia-container-toolkit (the
+  gpu-nvidia overlay). For reference, the retired 4070 Ti video lane
+  measured (2026-12-25, Q4_K_M streamed): 43.6 s/step at 832×480, ~15
+  min per 5 s take, VRAM peak ~13.5 GiB.
+- **exl3 conflict** — `Dockerfile.exl3` pins torch 2.9.0+cu128, which the
+  video layer's torch 2.14.1 cannot coexist with. Build exl3 with
+  `deploy.sh --no-video`; never stack both.
+
+The wrapper `backend/wan_s2v_server.py` manages a ComfyUI child process:
+at boot it converts the HF wav2vec2 audio encoder into ComfyUI's
+single-file `audio_encoders` format and rewrites `extra_model_paths.yaml`
+to point at the GGUF weights (and the distill-LoRA dir at `loras:`); per
+request it builds the official Wan2.2-S2V graph (chunked: 77-frame chunks
+at 16 fps, ≥ 73 required, so the shortest take is one chunk = 5.0 s and a
+`duration` rounds to whole chunks), streams the prompt, and returns the
+mp4 — with the driving audio muxed in as the take's own soundtrack, which
+is exactly what a sync-as-path aligner consumes.
+
+**Sung takes, the film-kit way** (the recipe's "a model that hears the
+song", for free): feed the lead-vocal stem — cut to exactly the take's
+length (whole seconds, 4–15), opening on ~0.7 s of silence, everything
+outside the shot's lines silenced — as `audio`, and a first frame of her
+(lips closed or just parted) as `image`. One or two lines per take. Draft
+with the Lightning 4-step LoRA (`"lora": "...rank64...",
+"lora_strength": 1.0, "steps": 4, "cfg": 1.0` — ~5 min per take), pick by
+ear, re-render keepers at the full 20 steps. Identity rides on the first
+frame alone (S2V takes one image — no reference-sheet input), so use a
+good image-model first frame and keep takes short.
+
+```bash
+# weights (~18 GB: Q4 GGUF + umt5 encoder + VAE + wav2vec2 + rank64 LoRA;
+# deploy.sh checks these automatically — this is only needed standalone)
+./scripts/download-models.sh s2v-q4 s2v-umt5 s2v-vae s2v-wav2vec2 s2v-lora-rank64
+
+# build the four layers (deploy.sh does exactly this; base first —
+# Dockerfile.video starts FROM llamaswap:local)
+docker compose -f docker-compose.yml build
+docker compose -f docker-compose.yml -f docker-compose.audio.yml build
+docker compose -f docker-compose.yml -f docker-compose.image.yml build
+docker compose -f docker-compose.yml -f docker-compose.video.yml build
+docker compose -f docker-compose.yml -f docker-compose.video.yml up -d
+
+# verify (video role boots on FIRST /v1/video/generations request, not at
+# container start — /health answers as soon as the proxy is up)
+curl -s localhost:11434/health | jq '{roles: .roles | keys}'
+```
+
+Quick smoke test (smallest legal take: one 77-frame chunk ≈ 5.0 s of
+audio, 480p):
+
+```bash
+# any ~5 s speech/song clip + a portrait first frame; base64 is the safe
+# encoding — the container only sees /opt/models and its own temp dirs
+AUDIO_B64=$(base64 -w0 speech.wav)
+IMAGE_B64=$(base64 -w0 portrait.png)
+curl -s localhost:11434/v1/video/generations \
+  -H 'Content-Type: application/json' \
+  -d "{\"model\": \"wan-s2v-14b\", \"image\": \"$IMAGE_B64\", \"audio\": \"$AUDIO_B64\", \"duration\": 5, \"resolution\": \"480p\"}" \
+  -o take.mp4
+ffprobe -v error -show_entries stream=nb_frames,r_frame_rate -of csv take.mp4
+# expect ~80 frames @ 16 fps
+```
+
+Deployment notes:
+
+- **One container for everything.** Video lives in the main container on
+  the main port (11434/9090/1234 aliases) with the shared VRAM guard: a
+  video load evicts chat/audio/embedding/image/music; every other
+  request evicts video in turn.
+- **Build order is load order.** Each layer re-tags `llamaswap:local`
+  FROM the previous one, so the four `build` commands above must run in
+  order — rebuilding the base out of order silently drops the layers
+  stamped after it.
 
 ### GPU access (per-vendor overlay)
 
@@ -1336,17 +1528,18 @@ as for chat.
 | `POST /v1/audio/transcriptions` | ASR (`role: asr`); OpenAI multipart upload → `{"text": ...}`. `response_format` = `json`/`text`/`srt`/`vtt`/`verbose_json` is honoured by the proxy regardless of backend |
 | `POST /v1/audio/transcriptions/stream` | Streaming ASR: OpenAI-shaped transcription SSE (`transcript.text.delta` → `transcript.text.done`); `mode: streaming` backends (e.g. `nemotron-asr-stream`, `qwen3-asr-stream`); multipart-only backends refused with 400 |
 | `POST /v1/audio/music` | Music generation (`role: music`, e.g. `minimax-music3` via audio.cpp): structured caption + lyrics in, binary WAV out; extras (seed, num_inference_steps, ...) pass through to the backend |
+| `POST /v1/video/generations` | Video generation (`role: video`, e.g. `wan-s2v-14b` via ComfyUI): `{"image": <base64\|data:URL\|path>, "audio": <...>, "duration"?, "resolution"?, ...}` in, lip-synced 16 fps binary mp4 out (`response_format: b64_json`/`json` for the metadata JSON instead). Boots the video server on first use; runs for minutes |
 | `POST /v1/audio/translations` | ASR translate-to-English (whisper.cpp supports via a `translate` form field; others pass through). Same `response_format` normalisation as transcriptions |
 | `GET /v1/audio/voices` | List TTS voices; `?model=<id>` selects/boots a specific backend — supertonic-3 reports built-ins F1..F5/M1..M5, clone models grow cached/voice-dir lists |
 | `POST /v1/registry/reload` | Re-read `backend/*.yaml` (admin) |
 | `GET /v1/registry/info` | Registry summary: roles, VRAM ranking, warnings, degraded conditions |
-| `POST /v1/reset` | Unload everything — chat LLM, TTS/ASR audio servers, the image and music servers, and the persistent embedding server (admin). Returns the full post-reset `/health` snapshot; each backend boots again on its next request |
-| `GET /health` | Proxy, chat llama-server, embedding, TTS/ASR, image, and music status, plus registry warnings/degraded |
+| `POST /v1/reset` | Unload everything — chat LLM, TTS/ASR audio servers, the image, music, and video servers, and the persistent embedding server (admin). Returns the full post-reset `/health` snapshot; each backend boots again on its next request |
+| `GET /health` | Proxy, chat llama-server, embedding, TTS/ASR, image, music, and video status, plus registry warnings/degraded |
 | `GET /metrics` | Prometheus text metrics (load/unload/swap counts, durations, failures, HTTP requests, recovered tool calls, context-overflow trims, token usage) |
 | `GET /v1/events` | Server-sent events (`model_loaded` / `model_unloaded` / `swap` / `load_failed`) |
 | `GET /api/version` | Ollama version probe (`{"version": "0.5.0"}`) |
 | `GET /api/tags` | Ollama-compatible model list (one entry per registry model, with `size`, `digest`, `details`) |
-| `GET /api/ps` | Ollama-compatible running-models list (chat LLM, embedding, TTS/ASR, image, music that are resident now, with `expires_at` from the idle unloader) |
+| `GET /api/ps` | Ollama-compatible running-models list (chat LLM, embedding, TTS/ASR, image, music, and video that are resident now, with `expires_at` from the idle unloader) |
 | `POST /api/show` | Ollama model metadata: `details`, `model_info` (context length), `capabilities`, `modified_at` |
 | `POST /api/chat` | Ollama chat adapter; NDJSON stream by default (`"stream": false` for one JSON object). Supports `messages`, `images` (base64), `tools`, `format`, and common `options` |
 | `POST /api/generate` | Ollama generate adapter around `prompt`/`system`/`images`; NDJSON stream by default; `raw` uses `/v1/completions` |
@@ -1513,6 +1706,46 @@ curl -s localhost:11434/v1/audio/music \
     "seed": 7,
     "response_format": "wav"
   }' -o song.wav
+
+# video generation (Wan2.2-S2V-14B via ComfyUI, baked into this image —
+# see "Video generation in Docker"): first frame + driving audio in,
+# lip-synced 16 fps mp4 out. image/audio accept base64, data: URLs, or
+# paths visible INSIDE the container (base64 is the safe one). duration is
+# rounded to whole generation chunks (one chunk = 80 frames = 5.0 s at
+# 16 fps, the shortest legal take); the response's duration_sec is the
+# actual length — trim in the cut stage. For film-kit sung takes, audio is
+# the lead-vocal stem cut to exactly the take's length (whole seconds,
+# ~0.7 s of silence first); drafts can opt into the 4-step Lightning LoRA.
+AUDIO_B64=$(base64 -w0 speech.wav)
+IMAGE_B64=$(base64 -w0 portrait.png)
+curl -s localhost:11434/v1/video/generations \
+  -H 'Content-Type: application/json' \
+  -d "{
+    \"model\": \"wan-s2v-14b\",
+    \"image\": \"$IMAGE_B64\",
+    \"audio\": \"$AUDIO_B64\",
+    \"prompt\": \"a person talking to the camera, subtle head movement\",
+    \"duration\": 5,
+    \"resolution\": \"480p\",
+    \"seed\": 12345
+  }" -o take.mp4
+
+# ... or the metadata JSON instead of the binary:
+curl -s localhost:11434/v1/video/generations \
+  -H 'Content-Type: application/json' \
+  -d "{\"image\": \"$IMAGE_B64\", \"audio\": \"$AUDIO_B64\", \"duration\": 5, \"response_format\": \"json\"}" | jq 'del(.video)'
+# -> {width, height, fps: 16, frames, duration_sec, seed, chunks,
+#     chunk_length, steps, cfg, elapsed_sec, model}
+
+# FAST DRAFTS: the Lightning 4-step distill LoRA (downloaded by deploy.sh;
+# s2v-lora-rank64). Per-request opt-in only — the default path never
+# touches it (finals keep the full 20 steps). Note: the LoRA was not
+# trained for S2V upstream; expect motion/quality loss — previews and
+# pacing checks, then re-render keepers in full quality.
+curl -s localhost:11434/v1/video/generations \
+  -H 'Content-Type: application/json' \
+  -d "{\"model\": \"wan-s2v-14b\", \"image\": \"$IMAGE_B64\", \"audio\": \"$AUDIO_B64\", \"duration\": 5, \"resolution\": \"480p\", \"lora\": \"lightx2v_I2V_14B_480p_cfg_step_distill_rank64_bf16.safetensors\", \"lora_strength\": 1.0, \"steps\": 4, \"cfg\": 1.0}" \
+  -o draft.mp4
 ```
 
 **Ollama compatibility notes.** Any client that speaks the Ollama API should
@@ -1575,6 +1808,18 @@ r = requests.post("http://localhost:11434/v1/audio/music", json={
     "duration": 30,
 })
 open("song.wav", "wb").write(r.content)
+
+# video generation (the image's video layer, same port)
+import base64, requests
+r = requests.post("http://localhost:11434/v1/video/generations", json={
+    "model": "wan-s2v-14b",
+    "image": base64.b64encode(open("portrait.png", "rb").read()).decode(),
+    "audio": base64.b64encode(open("speech.wav", "rb").read()).decode(),
+    "duration": 5,
+    "resolution": "480p",
+})
+r.raise_for_status()
+open("take.mp4", "wb").write(r.content)
 ```
 
 ## Authentication, metrics & operations

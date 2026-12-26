@@ -4,15 +4,18 @@
 # Deploys every backend, strictly in the order the images must be built:
 #
 #   1. base   — llama.cpp `llama-server`                (chat LLM + embedding)  [always]
-#   2. audio  — audio.cpp `audiocpp_server`               (TTS/ASR)
+#   2. audio  — audio.cpp `audiocpp_server`               (TTS/ASR/music)
 #             + whisper.cpp `whisper-server`              (ASR)
 #   3. image  — stable-diffusion.cpp `sd-server`          (text-to-image)
+#   4. video  — PyTorch (ROCm wheels) + ComfyUI              (Wan2.2-S2V video,
+#             R9700 — the only video lane; CUDA wheels are a two-arg
+#             override, see Dockerfile.video) + ComfyUI-GGUF
 #
-# The order matters: Dockerfile.audio and Dockerfile.image are BOTH
-# `FROM llamaswap:local` and stamp their host-built binaries into the SAME
-# image tag, so each overlay must be layered on top of the previous image
-# (base -> audio -> image). Rebuilding the base out of order silently drops
-# the audio/overlay layers already in the tag.
+# The order matters: Dockerfile.audio, Dockerfile.image and
+# Dockerfile.video are ALL `FROM llamaswap:local` and stamp their layers
+# into the SAME image tag, so each overlay must be layered on top of the
+# previous image (base -> audio -> image -> video). Rebuilding the base out
+# of order silently drops the overlay layers already in the tag.
 #
 # Strata (docker-compose.strata.yml) is different: it builds nothing — it
 # only bind-mounts the Strata install and the model disk (read-only) and
@@ -51,10 +54,11 @@
 # Usage:
 #   ./scripts/deploy.sh                       # build all + start (up -d)
 #   ./scripts/deploy.sh --build-only          # build all, do not start
-#   ./scripts/deploy.sh --no-audio            # skip audio (base + image)
-#   ./scripts/deploy.sh --no-image            # skip image (base + audio)
+#   ./scripts/deploy.sh --no-video            # skip video (base + audio + image)
+#   ./scripts/deploy.sh --no-audio            # skip audio (base + image + video)
+#   ./scripts/deploy.sh --no-image            # skip image (base + audio + video)
 #   ./scripts/deploy.sh --no-strata           # skip the Strata engine
-#   ./scripts/deploy.sh --no-audio --no-image # base only
+#   ./scripts/deploy.sh --no-audio --no-image --no-video # base only
 #   ./scripts/deploy.sh --verify              # also smoke-test after start
 #   ./scripts/deploy.sh --publish             # deploy, then tag + push the
 #                                             # image (rocm_cuda + latest)
@@ -129,6 +133,7 @@ fi
 
 INCLUDE_AUDIO=1
 INCLUDE_IMAGE=1
+INCLUDE_VIDEO=1
 INCLUDE_STRATA=1
 STRATA_EXPLICIT=0
 DO_UP=1
@@ -165,8 +170,12 @@ Deploy the full llamaswap stack. All backends are enabled by default.
 ./deploy.sh                       # build all + start (up -d)
 
 Options:
-  --no-audio      skip the audio overlay (base + image only)
-  --no-image      skip the image overlay (base + audio only)
+  --no-audio      skip the audio overlay (base + image + video only)
+  --no-image      skip the image overlay (base + audio + video only)
+  --no-video      skip the video overlay (base + audio + image only).
+                  NOTE: Dockerfile.exl3 pins torch 2.9, which conflicts
+                  with the video layer's torch — build exl3 with
+                  --no-video, never stack both.
   --no-strata     skip the Strata overlay (mounts the Strata install +
                   model disk; runtime-only, builds nothing)
   --strata        require the Strata overlay (missing files abort instead
@@ -185,7 +194,10 @@ Options:
   -h, --help      show this help
 
 Backends: base (llama.cpp), audio (audio.cpp + whisper.cpp),
-          image (stable-diffusion.cpp), strata (runtime-only, no image;
+          image (stable-diffusion.cpp), video (ROCm torch + ComfyUI by
+          default — the R9700 is the video GPU; a CUDA video rig
+          overrides TORCH_INDEX_URL/TORCH_SPEC, see Dockerfile.video),
+          strata (runtime-only, no image;
           auto-skipped on machines without the files).
 EOF
     exit "${1:-0}"
@@ -196,6 +208,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --no-audio)   INCLUDE_AUDIO=0 ;;
         --no-image)   INCLUDE_IMAGE=0 ;;
+        --no-video)   INCLUDE_VIDEO=0 ;;
         --strata)     INCLUDE_STRATA=1; STRATA_EXPLICIT=1 ;;
         --no-strata)  INCLUDE_STRATA=0 ;;
         --build-only) DO_UP=0 ;;
@@ -412,6 +425,25 @@ else
             ;;
     esac
 fi
+# The video layer ships the ROCm torch pair BY DEFAULT (the video lane
+# is the AMD R9700 — owner decision 2026-12-25). Without an AMD overlay
+# the container can't see any HIP device, so warn where the fix (or the
+# CUDA override) is one copy-paste. Checked OUTSIDE the else above so a
+# no-GPU host gets it too.
+if [ "$INCLUDE_VIDEO" = 1 ]; then
+    case " $GPU_OVERLAYS " in
+        *" gpu-rocm "*) ;;
+        *)
+            echo "deploy: warning: no AMD GPU overlay stacked, but the video" >&2
+            echo "        layer ships ROCm torch by default (the video lane is" >&2
+            echo "        the R9700). The video role will not find a HIP device." >&2
+            echo "        For a CUDA video rig rebuild with:" >&2
+            echo '          TORCH_INDEX_URL="" \' >&2
+            echo '          TORCH_SPEC="torch==2.16.0 torchvision==0.29.1" \' >&2
+            echo "        docker compose -f docker-compose.yml -f docker-compose.video.yml build" >&2
+            ;;
+    esac
+fi
 
 # --- ROCm runtime closure staging --------------------------------------------
 # The image's GPU runtime libs are stamped from the HOST's ROCm install — the
@@ -468,23 +500,35 @@ if command -v uv >/dev/null 2>&1; then
     cp -L "$(command -v uv)" "$ROOT/build/uv/uv"
 fi
 
-# --- build in order: base -> audio -> image ---------------------------------
+# --- build in order: base -> audio -> image -> video ------------------------
 # (strata builds nothing — it is a runtime-only overlay, see --strata)
-echo "==> [1/3] build base image (llama.cpp)"
+echo "==> [1/4] build base image (llama.cpp)"
 docker compose -f docker-compose.yml build
 
 if [ "$INCLUDE_AUDIO" = 1 ]; then
-    echo "==> [2/3] build audio overlay (audio.cpp + whisper.cpp)"
+    echo "==> [2/4] build audio overlay (audio.cpp + whisper.cpp)"
     docker compose -f docker-compose.yml -f docker-compose.audio.yml build
 else
-    echo "==> [2/3] audio overlay skipped (--no-audio)"
+    echo "==> [2/4] audio overlay skipped (--no-audio)"
 fi
 
 if [ "$INCLUDE_IMAGE" = 1 ]; then
-    echo "==> [3/3] build image overlay (stable-diffusion.cpp)"
+    echo "==> [3/4] build image overlay (stable-diffusion.cpp)"
     docker compose -f docker-compose.yml -f docker-compose.image.yml build
 else
-    echo "==> [3/3] image overlay skipped (--no-image)"
+    echo "==> [3/4] image overlay skipped (--no-image)"
+fi
+
+if [ "$INCLUDE_VIDEO" = 1 ]; then
+    echo "==> [4/4] build video overlay (ROCm torch + ComfyUI + GGUF nodes)"
+    if [ -n "${TORCH_SPEC:-}" ] || [ -n "${TORCH_INDEX_URL:-}" ]; then
+        echo "    torch override: TORCH_INDEX_URL='${TORCH_INDEX_URL:-}' TORCH_SPEC='${TORCH_SPEC:-}'"
+    else
+        echo "    torch pair: compose default (ROCm 7.2 wheels — the R9700 lane)"
+    fi
+    docker compose -f docker-compose.yml -f docker-compose.video.yml build
+else
+    echo "==> [4/4] video overlay skipped (--no-video)"
 fi
 
 # --- privilege / dependency helpers -----------------------------------------
@@ -562,6 +606,14 @@ if [ "$DO_UP" = 1 ] && [ "$DO_DOWNLOAD" = 1 ]; then
     if [ "$INCLUDE_IMAGE" = 1 ]; then
         NEEDED="$NEEDED flux-schnell flux-vae flux-clip_l flux-t5xxl"
     fi
+    if [ "$INCLUDE_VIDEO" = 1 ]; then
+        # Wan2.2-S2V: Q5_K_M unet (the shipping video role wan-s2v-r9700.yaml
+        # loads it fully resident on the 32 GiB R9700) + umt5 encoder + VAE +
+        # wav2vec2 audio encoder (~19 GB first run) + the Lightning rank64
+        # draft LoRA (the per-request 4-step fast path; rank128 and the Q4
+        # unet stay opt-in downloads).
+        NEEDED="$NEEDED s2v-q5 s2v-umt5 s2v-vae s2v-wav2vec2 s2v-lora-rank64"
+    fi
 
     if [ -z "$NEEDED" ]; then
         echo "==> no downloadable model bundles for this configuration"
@@ -608,6 +660,7 @@ for overlay in $GPU_OVERLAYS; do
 done
 [ "$INCLUDE_AUDIO" = 1 ] && FILES="$FILES -f docker-compose.audio.yml"
 [ "$INCLUDE_IMAGE" = 1 ] && FILES="$FILES -f docker-compose.image.yml"
+[ "$INCLUDE_VIDEO" = 1 ] && FILES="$FILES -f docker-compose.video.yml"
 [ "$INCLUDE_STRATA" = 1 ] && FILES="$FILES -f docker-compose.strata.yml"
 
 if [ "$DO_UP" = 1 ]; then
