@@ -429,7 +429,12 @@ async def health(request: Request):
     return _health_snapshot(request)
 
 
+# /api/v1/models: some ollama-style clients (open-webui's probe among
+# them) look for the OpenAI listing under /api/v1/ — serve the same
+# payload instead of a 404. The access-log filter in this module keeps
+# the repeated poll line out of the docker logs.
 @app.get("/v1/models")
+@app.get("/api/v1/models")
 async def list_models(request: Request):
     registry: Registry = request.app.state.registry
     data = [
