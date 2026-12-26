@@ -61,7 +61,7 @@ services:
     command:
       - /bin/sh
       - -c
-      - "apk add --no-cache curl aria2 >/dev/null 2>&1 && exec sh /scripts/download-models.sh s2v-q4 s2v-umt5 s2v-vae s2v-wav2vec2"
+      - "apk add --no-cache curl aria2 >/dev/null 2>&1 && exec sh /scripts/download-models.sh s2v-q5 s2v-umt5 s2v-vae s2v-wav2vec2"
 
   llamaswap:
     build:

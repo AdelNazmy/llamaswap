@@ -7,8 +7,9 @@
 #   2. audio  — audio.cpp `audiocpp_server`               (TTS/ASR/music)
 #             + whisper.cpp `whisper-server`              (ASR)
 #   3. image  — stable-diffusion.cpp `sd-server`          (text-to-image)
-#   4. video  — PyTorch (CUDA wheels) + ComfyUI           (Wan2.2-S2V video)
-#             + ComfyUI-GGUF
+#   4. video  — PyTorch (ROCm wheels) + ComfyUI              (Wan2.2-S2V video,
+#             R9700 — the only video lane; CUDA wheels are a two-arg
+#             override, see Dockerfile.video) + ComfyUI-GGUF
 #
 # The order matters: Dockerfile.audio, Dockerfile.image and
 # Dockerfile.video are ALL `FROM llamaswap:local` and stamp their layers
@@ -193,8 +194,10 @@ Options:
   -h, --help      show this help
 
 Backends: base (llama.cpp), audio (audio.cpp + whisper.cpp),
-          image (stable-diffusion.cpp), video (torch + ComfyUI, CUDA
-          wheels by default), strata (runtime-only, no image;
+          image (stable-diffusion.cpp), video (ROCm torch + ComfyUI by
+          default — the R9700 is the video GPU; a CUDA video rig
+          overrides TORCH_INDEX_URL/TORCH_SPEC, see Dockerfile.video),
+          strata (runtime-only, no image;
           auto-skipped on machines without the files).
 EOF
     exit "${1:-0}"
@@ -422,6 +425,25 @@ else
             ;;
     esac
 fi
+# The video layer ships the ROCm torch pair BY DEFAULT (the video lane
+# is the AMD R9700 — owner decision 2026-12-25). Without an AMD overlay
+# the container can't see any HIP device, so warn where the fix (or the
+# CUDA override) is one copy-paste. Checked OUTSIDE the else above so a
+# no-GPU host gets it too.
+if [ "$INCLUDE_VIDEO" = 1 ]; then
+    case " $GPU_OVERLAYS " in
+        *" gpu-rocm "*) ;;
+        *)
+            echo "deploy: warning: no AMD GPU overlay stacked, but the video" >&2
+            echo "        layer ships ROCm torch by default (the video lane is" >&2
+            echo "        the R9700). The video role will not find a HIP device." >&2
+            echo "        For a CUDA video rig rebuild with:" >&2
+            echo '          TORCH_INDEX_URL="" \' >&2
+            echo '          TORCH_SPEC="torch==2.16.0 torchvision==0.29.1" \' >&2
+            echo "        docker compose -f docker-compose.yml -f docker-compose.video.yml build" >&2
+            ;;
+    esac
+fi
 
 # --- ROCm runtime closure staging --------------------------------------------
 # The image's GPU runtime libs are stamped from the HOST's ROCm install — the
@@ -498,7 +520,12 @@ else
 fi
 
 if [ "$INCLUDE_VIDEO" = 1 ]; then
-    echo "==> [4/4] build video overlay (torch + ComfyUI)"
+    echo "==> [4/4] build video overlay (ROCm torch + ComfyUI + GGUF nodes)"
+    if [ -n "${TORCH_SPEC:-}" ] || [ -n "${TORCH_INDEX_URL:-}" ]; then
+        echo "    torch override: TORCH_INDEX_URL='${TORCH_INDEX_URL:-}' TORCH_SPEC='${TORCH_SPEC:-}'"
+    else
+        echo "    torch pair: compose default (ROCm 7.2 wheels — the R9700 lane)"
+    fi
     docker compose -f docker-compose.yml -f docker-compose.video.yml build
 else
     echo "==> [4/4] video overlay skipped (--no-video)"
@@ -580,11 +607,12 @@ if [ "$DO_UP" = 1 ] && [ "$DO_DOWNLOAD" = 1 ]; then
         NEEDED="$NEEDED flux-schnell flux-vae flux-clip_l flux-t5xxl"
     fi
     if [ "$INCLUDE_VIDEO" = 1 ]; then
-        # Wan2.2-S2V: Q4_K_M unet + umt5 encoder + VAE + wav2vec2 audio
-        # encoder (~18 GB first run) + the Lightning rank64 draft LoRA
-        # (the per-request 4-step fast path; rank128 and the Q5 unet stay
-        # opt-in downloads).
-        NEEDED="$NEEDED s2v-q4 s2v-umt5 s2v-vae s2v-wav2vec2 s2v-lora-rank64"
+        # Wan2.2-S2V: Q5_K_M unet (the shipping video role wan-s2v-r9700.yaml
+        # loads it fully resident on the 32 GiB R9700) + umt5 encoder + VAE +
+        # wav2vec2 audio encoder (~19 GB first run) + the Lightning rank64
+        # draft LoRA (the per-request 4-step fast path; rank128 and the Q4
+        # unet stay opt-in downloads).
+        NEEDED="$NEEDED s2v-q5 s2v-umt5 s2v-vae s2v-wav2vec2 s2v-lora-rank64"
     fi
 
     if [ -z "$NEEDED" ]; then
