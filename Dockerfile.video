@@ -97,7 +97,13 @@ RUN apt-get update \
 # import check (ComfyUI logs import errors loudly) is the compatibility
 # gate — if it ever breaks, step ComfyUI back to a tag contemporaneous
 # with the GGUF commit (Jan 2026) instead.
-RUN git clone --depth 1 --branch v0.50.0 \
+# NOTE: rm -rf first — this layer is built ON TOP of a base image that may
+# already carry ComfyUI from a previous video-layer bake (one image, one
+# tag; a torch-arg change invalidates this layer while the old tree is
+# still in the parent). Wiping keeps the pinned clone authoritative on
+# every build, fresh or layered.
+RUN rm -rf /opt/ComfyUI \
+    && git clone --depth 1 --branch v0.50.0 \
         https://github.com/comfyanonymous/ComfyUI.git /opt/ComfyUI \
     && mkdir -p /opt/ComfyUI/custom_nodes \
     && git clone https://github.com/city96/ComfyUI-GGUF.git \
