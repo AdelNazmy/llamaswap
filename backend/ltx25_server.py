@@ -168,12 +168,6 @@ MAX_FRAMES = 481            # ~20 s @ 24 fps — a VRAM guard, not a model limit
 GENERATION_TIMEOUT = 3000.0
 COMFY_READY_TIMEOUT = 300.0
 
-# Symlinks this wrapper owns inside ComfyUI's model dirs (staged at boot).
-_STAGED_LINKS = (
-    ("unet", "unet-gguf"), ("text_encoders", "clip"), ("vae", "video-vae"),
-    ("vae", "audio-vae"), ("latent_upscale_models", "upscaler"),
-)
-
 
 def log(msg: str) -> None:
     # stderr: llamaswap tails the backend's stderr into its own log.
@@ -518,6 +512,7 @@ class VideoBackend:
         self.args = args
         self.comfy = ComfyUI(args.comfyui_dir, args.comfyui_port)
         self.gen_lock = asyncio.Lock()  # ComfyUI queues serially anyway
+        self._staged_links: list[Path] = []  # symlinks this boot owns
 
     # -- startup -------------------------------------------------------------
 
@@ -541,6 +536,7 @@ class VideoBackend:
             if link.is_symlink() or link.exists():
                 link.unlink()
             link.symlink_to(path.resolve())
+            self._staged_links.append(link)
             log(f"staged {folder}/{path.name} -> {path}")
 
     def start(self) -> None:
@@ -553,16 +549,14 @@ class VideoBackend:
 
     def shutdown(self) -> None:
         self.comfy.stop()
-        # Unstage the symlinks we own so a later image-layer rebuild never
-        # ships stale links.
-        for folder, _ in _STAGED_LINKS:
-            for link in (self.args.comfyui_dir / "models" / folder).glob("*"):
-                if link.is_symlink() and str(link.resolve()).startswith(
-                        str(self.args.models_root)):
-                    try:
-                        link.unlink()
-                    except OSError:
-                        pass
+        # Unstage exactly the symlinks this boot created, so a later
+        # image-layer rebuild never ships stale links.
+        for link in self._staged_links:
+            try:
+                if link.is_symlink():
+                    link.unlink()
+            except OSError:
+                pass
 
     # -- generation ------------------------------------------------------------
 

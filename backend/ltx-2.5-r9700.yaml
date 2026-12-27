@@ -13,11 +13,9 @@
 # per-op — no bf16-sized RAM spike), Lightricks' gemma4-12b-with-proj INT8
 # text encoder (14.3 GiB, the official ComfyUI variant; offloads after
 # encoding), the official bf16 video+audio VAEs and the x2 latent spatial
-# upscaler (~2.7 GiB combined). They live on the host at
-# /mnt/Library/models/ltx-2.5 (the root disk has no room) and are bind-mounted
-# into the container at /opt/models/ltx-2.5 by docker-compose.video.yml (set
-# LTX_MODELS_HOST_DIR in .env to relocate). The wrapper symlinks them into
-# ComfyUI's model dirs at boot — it does NOT touch extra_model_paths.yaml
+# upscaler (~2.7 GiB combined) — ~34 GiB total, living in the shared model
+# root at /opt/models/ltx-2.5. The wrapper symlinks them into ComfyUI's
+# model dirs at boot — it does NOT touch extra_model_paths.yaml
 # (wan_s2v_server.py rewrites that file wholesale; symlink staging cannot
 # clobber it).
 #
@@ -46,16 +44,17 @@
 # Length: LTX-2.5 samples 24 fps; length = fps*duration + 1 frames (5 s ->
 # 121 frames -> 5.042 s — trim in the cut stage). Capped at ~20 s per take.
 #
-# Install (deploy.sh checks the mount; the files are NOT in
-# scripts/download-models.sh — they are license-gated and live on the host):
+# Install (the files are NOT in scripts/download-models.sh — they are
+# license-gated and fetched with the hf CLI into the shared model root):
 #   hf download unsloth/LTX-2.5-GGUF distilled/ltx-2.5-22b-distilled-Q6_K.gguf \
 #       vae/ltx-2.5-audio-vae-bf16.safetensors \
 #       latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors \
-#       --local-dir /mnt/Library/models/ltx-2.5
+#       LICENSE NOTICE \
+#       --local-dir /opt/models/ltx-2.5
 #   hf download Lightricks/LTX-2.5 \
 #       text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors \
 #       vae/ltx-2.5-video-vae-bf16.safetensors \
-#       --local-dir /mnt/Library/models/ltx-2.5
+#       --local-dir /opt/models/ltx-2.5
 name: ltx-2.5
 description: "Lightricks LTX-2.5 22B distilled Q6_K GGUF on the R9700 (ROCm) — text/image-to-video WITH native generated audio; official two-stage 8+3 recipe at 24 fps"
 role: video
