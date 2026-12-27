@@ -75,6 +75,15 @@ services:
         # or shell env (see the header + Dockerfile.video).
         TORCH_INDEX_URL: "${TORCH_INDEX_URL:-https://download.pytorch.org/whl/rocm7.2}"
         TORCH_SPEC: "${TORCH_SPEC:-torch==2.14.1+rocm7.2 torchvision==0.29.1+rocm7.2}"
+    volumes:
+      # LTX-2.5 weights (role ltx-2.5, ADDITIVE to wan-s2v-14b): license-
+      # gated Lightricks/unsloth downloads that live OUTSIDE the shared
+      # /opt/models root — the root disk has no room for ~34 GiB more, so
+      # they sit on the big host volume and are bind-mounted read-only.
+      # The ltx25 wrapper symlinks them into ComfyUI's model dirs at boot.
+      # Relocate with LTX_MODELS_HOST_DIR in .env; the files themselves are
+      # fetched with the hf CLI (see backend/ltx-2.5-r9700.yaml).
+      - "${LTX_MODELS_HOST_DIR:-/mnt/Library/models/ltx-2.5}:/opt/models/ltx-2.5:ro"
     depends_on:
       s2v-models-init:
         condition: service_completed_successfully

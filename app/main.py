@@ -1719,9 +1719,13 @@ async def _route_video(request: Request):
     backend's generic ``POST /v1/tasks/run`` (the same task shape audio.cpp
     uses for music)::
 
-        {"model": "wan-s2v-14b",        # llamaswap registry name (optional)
-         "image": "<path|data:URL|base64>",   # first frame (REQUIRED)
-         "audio": "<path|data:URL|base64>",   # driving speech/song (REQUIRED)
+        {"model": "wan-s2v-14b",        # llamaswap registry name (optional;
+                                        #   "ltx-2.5" picks the LTX lane)
+         "image": "<path|data:URL|base64>",   # first frame (REQUIRED for
+                                        #   audio-driven models; optional —
+                                        #   i2v first frame — for LTX-2.5)
+         "audio": "<path|data:URL|base64>",   # driving speech/song (REQUIRED
+                                        #   for audio-driven models only)
          "prompt": "...",               # optional scene/action description
          "negative_prompt": "...",      # optional
          "duration": 5.0,               # seconds -> chunk count (or "duration_sec")
@@ -1742,7 +1746,18 @@ async def _route_video(request: Request):
     on first use and idle-unloads like the other on-demand roles. Before a
     video request the chat LLM, TTS/ASR, embedding, image, and music
     servers are unloaded so the generator gets the whole GPU
-    (Settings.unload_on_video / unload_image_on_video).
+    (Settings.unload_on_video / unload_image_on_video). A modelless request
+    lands on the video model whose yaml declares ``meta.default: true``
+    (currently wan-s2v-14b — the original, audio-driven lane), falling back
+    to the alphabetically first video model when no yaml pins it.
+
+    REQUIRED FIELDS ARE PER-MODEL: a model whose capabilities include
+    "audio-driven" (wan-s2v-14b) needs BOTH "image" and "audio" — it
+    lip-syncs to supplied speech. Models WITHOUT that capability (LTX-2.5:
+    text-to-video + image-to-video + native generated audio) take an
+    OPTIONAL "image" (present = image-to-video first frame; absent =
+    text-to-video) and NO driving audio — the soundtrack is generated and
+    muxed into the mp4. The backend validates whatever the request carries.
 
     LENGTH: the model samples in chunks of 77 frames at 16 fps (>= 73
     required), so the shortest take is ~5.0 s; a duration request is rounded
@@ -1772,7 +1787,12 @@ async def _route_video(request: Request):
                 404, "no video model configured", "server_error"
             )
             return JSONResponse(status_code=status, content=payload)
-        model = configs[0].name
+        # Modelless requests land on the yaml that pins meta.default: true
+        # (wan-s2v-14b owns the plain name), else the alphabetically first.
+        model = next(
+            (c.name for c in configs if getattr(c.meta, "default", None)),
+            configs[0].name,
+        )
     try:
         cfg = registry.get(model)
     except UnknownModelError as exc:
@@ -1797,7 +1817,12 @@ async def _route_video(request: Request):
     # resident servers and before the minutes-long generation. The film kit
     # should send base64/data URLs: the container only sees /opt/models and
     # its own staging dirs, so host paths mostly won't resolve.
-    for field in ("image", "audio"):
+    # Only audio-driven models (wan-s2v-14b: first frame + driving speech)
+    # REQUIRE both fields; text-to-video-capable models (LTX-2.5) take an
+    # optional "image" and no audio — their backend validates the rest.
+    capabilities = set(cfg.meta.capabilities or [])
+    required_media = ("image", "audio") if "audio-driven" in capabilities else ()
+    for field in required_media:
         value = obj.get(field)
         if value is None or (isinstance(value, str) and not value.strip()):
             status, payload = _error(

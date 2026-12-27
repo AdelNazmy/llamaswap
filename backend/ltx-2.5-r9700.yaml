@@ -1,0 +1,108 @@
+# Lightricks LTX-2.5 (22B audio-video DiT, distilled GGUF) on the AMD R9700
+# (32 GiB, ROCm) — the SECOND video lane behind /v1/video/generations,
+# ADDITIVE to wan-s2v-14b. Text-to-video AND image-to-video (first frame),
+# with NATIVE generated audio: the model samples a joint audio+video latent,
+# so every take ships a soundtrack (dialogue/SFX/score driven by the prompt)
+# muxed into the returned mp4; "separate_audio": true also returns it as a
+# standalone mp3. Modelless requests keep landing on wan-s2v-14b (its yaml
+# pins meta.default: true) — pick THIS model with "model": "ltx-2.5".
+#
+# Weights (LTX-2.x Community License ACCEPTED on the owner's HF account,
+# token adelnazmy2002): unsloth/LTX-2.5-GGUF distilled Q6_K DiT (16.6 GiB on
+# disk, ComfyUI-GGUF keeps the quantized storage mmap'd and dequantizes
+# per-op — no bf16-sized RAM spike), Lightricks' gemma4-12b-with-proj INT8
+# text encoder (14.3 GiB, the official ComfyUI variant; offloads after
+# encoding), the official bf16 video+audio VAEs and the x2 latent spatial
+# upscaler (~2.7 GiB combined). They live on the host at
+# /mnt/Library/models/ltx-2.5 (the root disk has no room) and are bind-mounted
+# into the container at /opt/models/ltx-2.5 by docker-compose.video.yml (set
+# LTX_MODELS_HOST_DIR in .env to relocate). The wrapper symlinks them into
+# ComfyUI's model dirs at boot — it does NOT touch extra_model_paths.yaml
+# (wan_s2v_server.py rewrites that file wholesale; symlink staging cannot
+# clobber it).
+#
+# Serving stack: backend/ltx25_server.py manages its own ComfyUI subprocess
+# (the SAME pinned v0.50.0 + ComfyUI-GGUF image as wan — ComfyUI v0.50.0 has
+# NATIVE LTX-2.5 nodes and the pinned ComfyUI-GGUF accepts the "ltxv" GGUF
+# arch, so NO custom node and NO image changes were needed) and builds the
+# official "Text/Image to Video (LTX-2.5)" distilled template as an API
+# graph: two-stage sampling (8-step schedule at base res -> 2x latent
+# upsample -> 3-step refine), LTXVDualCFGGuider cfg 1/1, euler_ancestral.
+# The request's steps/steps2 must stay on the official counts (8 / 3 or 0) —
+# the schedules are fixed ManualSigmas lists, not a parametric scheduler.
+#
+# VRAM: Q6_K DiT ~16.6 GiB resident + VAEs/upscaler ~3 GiB + the INT8 text
+# encoder during encoding (~14.3 GiB, offloaded before sampling) — declared
+# footprint 28 GiB, same guard class as wan-s2v-14b. Stage 2 samples at 2x
+# the base resolution (2560x1408 for the default 1280x704), which is the
+# peak — if a card ever runs out, "upscale": false drops to single-stage
+# (lower spatial detail, the official fallback).
+#
+# RDNA3 caveat: an RX 7900 XTX user hit a text-encoder attention bug that
+# broke speech-following (garbled generated dialogue). The R9700 (RDNA4) was
+# NOT affected in the verification takes, but the workaround is wired:
+# request "text_encoder_device": "cpu" runs the gemma encoder offloaded.
+#
+# Length: LTX-2.5 samples 24 fps; length = fps*duration + 1 frames (5 s ->
+# 121 frames -> 5.042 s — trim in the cut stage). Capped at ~20 s per take.
+#
+# Install (deploy.sh checks the mount; the files are NOT in
+# scripts/download-models.sh — they are license-gated and live on the host):
+#   hf download unsloth/LTX-2.5-GGUF distilled/ltx-2.5-22b-distilled-Q6_K.gguf \
+#       vae/ltx-2.5-audio-vae-bf16.safetensors \
+#       latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors \
+#       --local-dir /mnt/Library/models/ltx-2.5
+#   hf download Lightricks/LTX-2.5 \
+#       text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors \
+#       vae/ltx-2.5-video-vae-bf16.safetensors \
+#       --local-dir /mnt/Library/models/ltx-2.5
+name: ltx-2.5
+description: "Lightricks LTX-2.5 22B distilled Q6_K GGUF on the R9700 (ROCm) — text/image-to-video WITH native generated audio; official two-stage 8+3 recipe at 24 fps"
+role: video
+command:
+  binary: /opt/venv/bin/python
+  args:
+    - "-u"
+    - "/app/backend/ltx25_server.py"
+    - "--comfyui-dir"
+    - "/opt/ComfyUI"
+    - "--models-root"
+    - "/opt/models"
+    - "--unet-gguf"
+    - "ltx-2.5/distilled/ltx-2.5-22b-distilled-Q6_K.gguf"
+    - "--clip"
+    - "ltx-2.5/text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors"
+    - "--video-vae"
+    - "ltx-2.5/vae/ltx-2.5-video-vae-bf16.safetensors"
+    - "--audio-vae"
+    - "ltx-2.5/vae/ltx-2.5-audio-vae-bf16.safetensors"
+    - "--upscaler"
+    - "ltx-2.5/latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors"
+    # Per-generation budget (seconds). Two-stage distilled takes on the
+    # R9700 are minutes, but the 22B DiT at 2x resolution is unproven on
+    # slow paths — stay well above the measured wall time and BELOW the
+    # video route's proxy timeout (app/main.py _VIDEO_UPSTREAM_TIMEOUT =
+    # 7200), same pattern as wan-s2v-14b.
+    - "--timeout"
+    - "7000"
+  env:
+    # ROCm device pin (same container view as wan-s2v-14b: the R9700 is the
+    # only AMD card when the gpu-rocm overlay is attached).
+    HIP_VISIBLE_DEVICES: "0"
+host: 127.0.0.1
+port: 8116
+meta:
+  # VRAM guard affinity: the R9700 — conflicts with the chat LLM resident
+  # there and with wan-s2v-14b (same role: RoleServerManager swaps video
+  # servers, so only one is ever resident).
+  gpu_group: r9700
+  family: ltx-2.5
+  # "audio-driven" is deliberately ABSENT: that capability is what
+  # /v1/video/generations uses to REQUIRE the Wan-style image+audio fields.
+  # LTX takes "image" (optional, first frame) and NO driving audio — its
+  # soundtrack is generated. "text-to-video" is what makes "image" optional.
+  capabilities: [video, text-to-video, image-to-video, native-audio]
+  request_format: json
+  # Declared footprint for the distilled Q6_K mix (DiT + VAEs + upscaler
+  # resident, INT8 text encoder during the encode phase).
+  vram_gb: 28
