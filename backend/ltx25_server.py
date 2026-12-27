@@ -486,7 +486,7 @@ class ComfyUI:
                     "see the log above"
                 )
             try:
-                r = httpx.get(f"{self.base_url}/system_stats", timeout=2.0)
+                r = httpx.get(f"{self.base_url}/api/system_stats", timeout=2.0)
                 if r.status_code == 200:
                     log(f"ComfyUI ready on port {self.port}")
                     return
@@ -514,21 +514,21 @@ class ComfyUI:
         that would silently run ahead of the next request."""
         try:
             async with httpx.AsyncClient(base_url=self.base_url, timeout=10.0) as c:
-                await c.post("/queue", json={"clear": True})
+                await c.post("/api/queue", json={"clear": True})
         except httpx.HTTPError:
             pass
 
     async def clear_history(self) -> None:
         try:
             async with httpx.AsyncClient(base_url=self.base_url, timeout=10.0) as c:
-                await c.post("/history", json={"clear": True})
+                await c.post("/api/history", json={"clear": True})
         except httpx.HTTPError:
             pass
 
     async def interrupt(self) -> None:
         try:
             async with httpx.AsyncClient(base_url=self.base_url, timeout=10.0) as c:
-                await c.post("/interrupt")
+                await c.post("/api/interrupt")
         except httpx.HTTPError:
             pass
 
@@ -783,7 +783,7 @@ class VideoBackend:
             base_url=self.comfy.base_url, timeout=60.0,
         ) as client:
             resp = await client.post(
-                "/prompt",
+                "/api/prompt",
                 json={"prompt": graph, "client_id": "llamaswap-ltx25"},
             )
         if resp.status_code != 200:
@@ -809,7 +809,7 @@ class VideoBackend:
             base_url=self.comfy.base_url, timeout=30.0,
         ) as client:
             while time.monotonic() < deadline:
-                resp = await client.get(f"/history/{prompt_id}")
+                resp = await client.get(f"/api/history/{prompt_id}")
                 if resp.status_code == 200:
                     hist = resp.json()
                     if prompt_id in hist:
