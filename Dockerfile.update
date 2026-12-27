@@ -7,10 +7,22 @@
 # image layout.
 ARG BASE_IMAGE=adelnazmy2002/llamaswap:rocm_cuda
 
+# The dashboard's page, built the same way the base Dockerfile builds it
+# (identical stage text, so an update image and a full rebuild carry the
+# same file). One self-contained document; no Node at runtime.
+FROM node:22-slim AS dashboard-build
+WORKDIR /dashboard
+COPY dashboard/package.json dashboard/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY dashboard/ ./
+RUN npm run build
+
 FROM ${BASE_IMAGE}
 
 COPY app ./app
 COPY backend ./backend
+# The built dashboard page: one ~640 KB document (see the dashboard-build stage).
+COPY --from=dashboard-build /dashboard/dist/index.html ./dashboard/dist/index.html
 
 COPY opencode ./opencode
 COPY scripts/install-opencode.py ./scripts/install-opencode.py

@@ -1355,6 +1355,13 @@ against either one (`localhost:11434` ↔ `localhost:9090`).
 
 Notes:
 
+- The image builds the admin dashboard (`dashboard/` — the browser UI served
+  at `/`) in a `node:22` stage and bakes the one-file output in at
+  `/app/dashboard/dist/index.html`; the container needs no Node at runtime.
+  The page talks to its own origin (`/health`, `/v1/models`, `/metrics`,
+  `/v1/events`), so the published ports above serve it unchanged. `Dockerfile.update`
+  carries the identical stage, so update images and full rebuilds ship the
+  same page.
 - The binary ends up at `build/bin/llama-server`; either run llama.cpp from
   its clone location or move it and update `binary:` in the model YAMLs.
 - Verify the GPU backend before pointing llamaswap at it — the server logs
@@ -1502,7 +1509,7 @@ the reference, and `-o`/`--out` sets the output. Run
 
 | Endpoint                                                              | Description                                                                                                                                                        |
 | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `GET /`                                                             | Admin dashboard (live model states, one-click load/unload)                                                                                                         |
+| `GET /`                                                             | Admin dashboard (the built page in `dashboard/` — overview, role servers, live events, per-model views, one-click load/unload; falls back to a tiny inline page when `dashboard/dist/index.html` is absent) |
 | `GET /v1/models`                                                    | List models from the registry (OpenAI shape) with live `state`/`loaded`                                                                                        |
 | `GET /v1/models/{model}`                                            | One model entry (with live `state`/`loaded`)                                                                                                                   |
 | `POST /v1/models/{model}/load`                                      | Preload/warm a model (admin)                                                                                                                                       |
