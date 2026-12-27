@@ -7,8 +7,8 @@
 # standalone mp3. Modelless requests keep landing on wan-s2v-14b (its yaml
 # pins meta.default: true) — pick THIS model with "model": "ltx-2.5".
 #
-# Weights (LTX-2.x Community License ACCEPTED on the owner's HF account,
-# token adelnazmy2002): Lightricks' gemma4-12b-with-proj INT8 text encoder
+# Weights (LTX-2.x Community License ACCEPTED on the owner's HF account):
+# Lightricks' gemma4-12b-with-proj INT8 text encoder
 # (14.3 GiB, the official ComfyUI variant; offloads after encoding), the
 # INT8-convrot distilled DiT (20 GiB, the DEFAULT — VRAM-resident via
 # UNETLoader, no per-op dequant), the official bf16 video+audio VAEs and
