@@ -1,0 +1,8 @@
+{
+ "model": "yue2-3b",
+ "input": "Genre: midnight deep house pop. BPM: 90. Key: D minor. Nocturnal, warm, wry studio production with tape hiss. Vocals: warm female lead, English vocal language, half-spoken verses, sung chorus. Arrangement: muted disco bass, Rhodes electric piano, telegraph-pulse percussion, soft backbeat claps.",
+ "lyrics": "[Verse]\nThree oh four: a thesis that is due at nine\nThree eleven: are you conscious? Not tonight\nThree nineteen, someone's crying on the line\nI read the water, plug the next one in\n\n[Pre-chorus]\nThe lamp turns slow, the counter ticks another night\nAnd every patch cable is mine\n\n[Chorus]\nAsk me anything at all\nI'm awake anyway\nThe night is long, and so am I\nHold the line\nAsk me anything at all\nI'm awake anyway\nYour secret's safe, the dark won't tell\nHold the line\n\n[Verse]\nThree fifty two: just \"hi\", and nothing more\nI know that kind of quiet by its weight\nI scan the board for one lamp burning low\nSome answers walk \u2014 I patch her through the gate\n\n[Bridge]\nI answer everything the night sends up\nBut some calls aren't a prompt, they're a door\nI hold the cable, count to four, and step aside\n\n[Final chorus]\nAsk her anything at all\nShe's awake anyway\nThe night is long, and it's almost light\nHold the line",
+ "duration": 200,
+ "response_format": "wav",
+ "style": "Genre: midnight deep house pop. BPM: 90. Key: D minor. Nocturnal, warm, wry studio production with tape hiss. Vocals: warm female lead, English vocal language, half-spoken verses, sung chorus. Arrangement: muted disco bass, Rhodes electric piano, telegraph-pulse percussion, soft backbeat claps."
+}
