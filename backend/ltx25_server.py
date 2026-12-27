@@ -1133,9 +1133,26 @@ def main() -> None:
         backend.shutdown()
         sys.exit(1)
 
-    # uvicorn owns SIGTERM/SIGINT; its lifespan shutdown stops ComfyUI, so
-    # an idle-unload SIGTERM frees the GPU (same contract as every other
-    # llamaswap backend).
+    # Take ownership of SIGTERM: when the VRAM guard evicts this server
+    # MID-TAKE, uvicorn's graceful shutdown would otherwise wait out the
+    # in-flight request (minutes), the manager's stop timeout fires, and
+    # the SIGKILL leaks the ComfyUI child with its ~20+ GiB of VRAM (the
+    # Dec-27 orphan that blocked the next model load). Stopping the child
+    # FIRST frees the GPU immediately; uvicorn then finishes its own
+    # shutdown whenever it gets to it.
+    import signal
+
+    def _on_sigterm(signum, frame):
+        log("SIGTERM: stopping the ComfyUI child before uvicorn shutdown")
+        backend.comfy.stop()
+        signal.signal(signal.SIGTERM, signal.SIG_DFL)
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    signal.signal(signal.SIGTERM, _on_sigterm)
+
+    # uvicorn owns SIGINT; its lifespan shutdown stops ComfyUI, so an
+    # idle-unload SIGTERM (or the handler above) frees the GPU (same
+    # contract as every other llamaswap backend).
     uvicorn.run(app, host=args.host, port=args.port, log_level="warning")
 
 

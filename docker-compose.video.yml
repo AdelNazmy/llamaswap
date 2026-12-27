@@ -89,6 +89,12 @@ services:
       # minutes, not seconds — so video gets a 4-hour residency instead of
       # the 300 s global default.
       LLAMASWAP_IDLE_UNLOAD_VIDEO_SECONDS: "${LLAMASWAP_IDLE_UNLOAD_VIDEO_SECONDS:-14400}"
+      # Render priority: a chat request does NOT evict a video take
+      # mid-render (a Dec-27 segment take was killed this way mid-flight,
+      # 502-ing the caller). While a take holds the R9700 the chat LLM
+      # simply cannot load — chat yields, then reloads when the video lane
+      # idles out. Set true to give chat eviction priority again.
+      LLAMASWAP_UNLOAD_VIDEO_ON_LLM: "${LLAMASWAP_UNLOAD_VIDEO_ON_LLM:-false}"
     # ComfyUI/torch inference is single-process; 8 GiB of shared memory
     # keeps any tensor-board-style IPC off the 64 MiB default.
     shm_size: "8gb"
