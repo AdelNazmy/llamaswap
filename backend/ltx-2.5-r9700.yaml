@@ -24,8 +24,11 @@
 # NATIVE LTX-2.5 nodes and the pinned ComfyUI-GGUF accepts the "ltxv" GGUF
 # arch, so NO custom node and NO image changes were needed) and builds the
 # official "Text/Image to Video (LTX-2.5)" distilled template as an API
-# graph: two-stage sampling (8-step schedule at base res -> 2x latent
-# upsample -> 3-step refine), LTXVDualCFGGuider cfg 1/1, euler_ancestral.
+# graph. DEFAULT is single-stage (8-step schedule at base res, euler_
+# ancestral, LTXVDualCFGGuider cfg 1/1) — a ~3-4 min 8 s take at 720p.
+# "upscale": true opts into the official two-stage recipe (2x latent
+# upsample + 3-step refine — the sharpest detail, but measured 380 s/it
+# GGUF / 291 s/it INT8 at the 2x resolution on the R9700: ~25 min for 8 s).
 # The request's steps/steps2 must stay on the official counts (8 / 3 or 0) —
 # the schedules are fixed ManualSigmas lists, not a parametric scheduler.
 #

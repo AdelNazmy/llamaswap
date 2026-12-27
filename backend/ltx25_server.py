@@ -20,10 +20,9 @@ declares ``meta.default: true``).
         "width": 1280, "height": 704,    # multiples of 32 (or "resolution"
                                          # "480p" -> 832x480, "720p" -> 1280x704)
         "steps": 8,                  # stage-1 steps (distilled default)
-        "steps2": 3,                 # stage-2 refine steps (0 or upscale=false
-                                     #   -> single stage)
-        "upscale": true,             # official two-stage recipe (2x latent
-                                     #   upsample + refine)
+        "upscale": false,            # DEFAULT: single stage. true = official
+                                     #   two-stage recipe (2x latent upsample
+                                     #   + "steps2": 3 refine — sharp but slow)
         "cfg": 1.0, "audio_cfg": 1.0,    # LTXVDualCFGGuider per-modality scales
                                          #   (distilled: 1/1; dev model: 3/3)
         "image_strength": 0.7,       # i2v first-frame strength (stage 1)
@@ -155,7 +154,14 @@ FPS = 24
 SIGMAS_STAGE1 = "1.0, 0.99375, 0.9875, 0.98125, 0.975, 0.909375, 0.725, 0.421875, 0.0"
 SIGMAS_STAGE2 = "0.85, 0.7250, 0.4219, 0.0"
 DEFAULT_STEPS = 8      # stage-1 steps (the sigmas above are 8 intervals)
-DEFAULT_STEPS2 = 3     # stage-2 refine steps
+DEFAULT_STEPS2 = 3     # stage-2 refine steps (ONLY when "upscale": true)
+# Default recipe: SINGLE-STAGE (8 steps at base res) — the 2x latent
+# upsample + refine is quadratically expensive on this card (measured Dec-27
+# on the R9700: stage 2 alone ran 380 s/it GGUF / 291 s/it INT8 at 720p, vs
+# 16-22 s/it stage 1 — a 24-minute 8 s clip). Owners opt INTO the official
+# two-stage recipe per request with "upscale": true when they want the
+# sharpest spatial detail and can wait.
+DEFAULT_UPSCALE = False
 DEFAULT_WIDTH, DEFAULT_HEIGHT = 1280, 704
 RESOLUTIONS = {"480p": (832, 480), "720p": (1280, 704)}
 # i2v first-frame preprocessing (official template chain, done in-wrapper):
@@ -645,20 +651,24 @@ class VideoBackend:
                 "stage-1 sigma schedule is the official fixed 8-interval list "
                 "(set 'steps': 8 or omit the field)"
             )
-        steps2 = int(req.get("steps2") if req.get("steps2") is not None
-                     else DEFAULT_STEPS2)
+        # Two-stage is OPT-IN (see DEFAULT_UPSCALE): "upscale": true adds the
+        # 2x latent upsample + 3-step refine. An explicit "steps2" implies
+        # the two-stage intent.
+        upscale = req.get("upscale")
+        steps2 = req.get("steps2")
+        if upscale is None and steps2 is None:
+            upscale = DEFAULT_UPSCALE
+            steps2 = DEFAULT_STEPS2 if upscale else 0
+        else:
+            upscale = bool(upscale) if upscale is not None else True
+            steps2 = int(steps2) if steps2 is not None else DEFAULT_STEPS2
+            if not upscale:
+                steps2 = 0
         if steps2 not in (0, DEFAULT_STEPS2):
             raise ValueError(
                 f"steps2 must be 0 (single stage) or {DEFAULT_STEPS2} — the "
                 "stage-2 refine schedule is the official fixed 3-interval list"
             )
-        upscale = req.get("upscale")
-        if upscale is not None:
-            upscale = bool(upscale)
-            if not upscale:
-                steps2 = 0
-        else:
-            upscale = steps2 > 0
         cfg = float(req.get("cfg") if req.get("cfg") is not None else 1.0)
         audio_cfg = float(req.get("audio_cfg") if req.get("audio_cfg") is not None
                           else 1.0)
