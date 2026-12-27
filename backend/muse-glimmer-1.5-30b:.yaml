@@ -33,8 +33,8 @@ meta:
   # VRAM guard affinity: the Radiance fleet (30.5 GiB) only fits on the
   # R9700 (31.9 GiB card).
   gpu_group: r9700
-  context_length: 262144
-  family: qwen
+  context_length: 225280
+  family: muse
   capabilities: [chat,vision]
   health_path: /v1/health
   ready_path: /admin/fleet
