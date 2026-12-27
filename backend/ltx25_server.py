@@ -245,9 +245,18 @@ def _decode_audio(value: Any) -> tuple[bytes, str]:
                "audio/mpeg": ".mp3", "audio/mp3": ".mp3",
                "audio/flac": ".flac", "audio/ogg": ".ogg"}.get(mime, "")
         try:
-            return base64.b64decode(b64, validate=True), ext
+            data = base64.b64decode(b64, validate=True)
         except Exception as exc:  # noqa: BLE001
             raise ValueError(f"'audio' data URL is not valid base64: {exc}")
+        if not data:
+            raise ValueError("'audio' decoded to zero bytes")
+        if not ext:
+            # generic mime (application/octet-stream): sniff the bytes
+            ext = next((e for m, e in _AUDIO_MAGIC if data.startswith(m)), "")
+            if not ext:
+                raise ValueError(
+                    "'audio' bytes do not look like wav/mp3/flac/ogg")
+        return data, ext
     candidate = Path(value)
     if candidate.is_file():
         return candidate.read_bytes(), candidate.suffix.lower()
@@ -289,11 +298,18 @@ def _resize_first_frame(data: bytes, longer: int) -> bytes:
     return out.getvalue()
 
 
-def _stage(data: bytes, ext: str, input_dir: Path, req_id: str) -> str:
-    """Write one image blob into ComfyUI's input dir; returns its filename."""
+def _stage(data: bytes, ext: str, input_dir: Path, req_id: str,
+           kind: str) -> str:
+    """Write one media blob into ComfyUI's input dir; returns its filename.
+
+    ``kind`` ('image' | 'audio') names the file — the SAME request can stage
+    both, and they must never share a name (a shared name made the audio
+    overwrite the first frame and LoadImage fail with 'No video stream
+    found', the Dec-27 a2v take).
+    """
     if not ext:
-        ext = ".png"
-    name = f"llamaswap_image_{req_id}{ext}"
+        ext = {"image": ".png", "audio": ".wav"}.get(kind, ".bin")
+    name = f"llamaswap_{kind}_{req_id}{ext}"
     (input_dir / name).write_bytes(data)
     return name
 
@@ -695,7 +711,7 @@ class VideoBackend:
             img_bytes = _resize_first_frame(img_bytes, I2V_RESIZE_LONGER)
             input_dir = a.comfyui_dir / "input"
             input_dir.mkdir(parents=True, exist_ok=True)
-            image_name = _stage(img_bytes, img_ext, input_dir, req_id)
+            image_name = _stage(img_bytes, img_ext, input_dir, req_id, "image")
 
         # --- audio (OPTIONAL: present = a2v / lip sync — the video moves
         # to the supplied track, whose ORIGINAL waveform is muxed in) ---
@@ -704,7 +720,7 @@ class VideoBackend:
             aud_bytes, aud_ext = _decode_audio(req["audio"])
             input_dir = a.comfyui_dir / "input"
             input_dir.mkdir(parents=True, exist_ok=True)
-            audio_name = _stage(aud_bytes, aud_ext, input_dir, req_id)
+            audio_name = _stage(aud_bytes, aud_ext, input_dir, req_id, "audio")
 
         width = int(req.get("width") or 0)
         height = int(req.get("height") or 0)
