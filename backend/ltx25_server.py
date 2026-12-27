@@ -275,11 +275,11 @@ def duration_to_frames(duration: float, fps: float) -> int:
     return max(8, min(frames, cap))
 
 
-def build_graph(*, req_id: str, unet_name: str, clip_name: str,
-                video_vae_name: str, audio_vae_name: str, upscaler_name: str,
-                prompt: str, negative_prompt: str, width: int, height: int,
-                frames: int, fps: float, steps2: int,
-                cfg: float, audio_cfg: float, seed: int,
+def build_graph(*, req_id: str, unet_name: str, unet_class: str,
+                clip_name: str, video_vae_name: str, audio_vae_name: str,
+                upscaler_name: str, prompt: str, negative_prompt: str,
+                width: int, height: int, frames: int, fps: float,
+                steps2: int, cfg: float, audio_cfg: float, seed: int,
                 image_name: Optional[str] = None,
                 image_strength: float = I2V_STAGE1_STRENGTH,
                 text_encoder_device: str = "default") -> dict[str, Any]:
@@ -289,6 +289,11 @@ def build_graph(*, req_id: str, unet_name: str, clip_name: str,
     is imposed INTO the empty video latent by LTXVImgToVideoInplace at both
     stages (strength 0.7 then 1.0), exactly like the official template.
     ``steps2 <= 0`` or an empty upscaler name drops stage 2 (single stage).
+
+    ``unet_class`` picks the DiT loader: "UnetLoaderGGUF" (default — the
+    unsloth Q6_K quant, mmap'd, dequantized per-op) or "UNETLoader" (the
+    Lightricks INT8-convrot safetensors, fully resident in VRAM — the fast
+    path at high resolution; request "unet": "int8").
 
     NOTE on step counts: the distilled sigma schedules are FIXED official
     lists (8 stage-1 intervals, 3 stage-2), not a parametric scheduler — the
@@ -303,8 +308,16 @@ def build_graph(*, req_id: str, unet_name: str, clip_name: str,
     re-denoises it from sigma 0.85 (official template behavior).
     """
     g: dict[str, Any] = {}
-    g["1"] = {"class_type": "UnetLoaderGGUF",
-              "inputs": {"unet_name": unet_name}}
+    # DiT loader: UnetLoaderGGUF (quantized blocks stay mmap'd, dequantized
+    # per-op — small RAM, slow at high res) or UNETLoader (INT8-convrot
+    # safetensors, fully decompressed and VRAM-resident — the fast path).
+    if unet_class == "UNETLoader":
+        g["1"] = {"class_type": "UNETLoader",
+                  "inputs": {"unet_name": unet_name,
+                             "weight_dtype": "default"}}
+    else:
+        g["1"] = {"class_type": "UnetLoaderGGUF",
+                  "inputs": {"unet_name": unet_name}}
     g["2"] = {"class_type": "CLIPLoader",
               "inputs": {"clip_name": clip_name, "type": "ltxv",
                          "device": text_encoder_device}}
@@ -530,8 +543,16 @@ class VideoBackend:
     def prepare(self) -> None:
         """Validate weights + stage symlinks into ComfyUI's model dirs."""
         a = self.args
+        if a.unet_int8 and not a.unet_int8.is_file():
+            # The INT8 fast-path weights are OPTIONAL — a missing file must
+            # not take the whole role down (requests fall back to 'gguf').
+            log(f"warning: --unet-int8 file not found ({a.unet_int8}); "
+                "request 'unet': 'int8' is disabled until it exists")
+            a.unet_int8 = None
         pairs = (
-            (a.unet_gguf, "unet"), (a.clip, "text_encoders"),
+            (a.unet_gguf, "unet"),
+            (a.unet_int8, "diffusion_models") if a.unet_int8 else None,
+            (a.clip, "text_encoders"),
             (a.video_vae, "vae"), (a.audio_vae, "vae"),
             (a.upscaler, "latent_upscale_models") if a.upscaler else None,
         )
@@ -654,6 +675,25 @@ class VideoBackend:
                 "('cpu' is the RDNA3 speech-following workaround)"
             )
 
+        # DiT loader: "gguf" (default, mmap'd Q6_K, dequant per-op) or
+        # "int8" (Lightricks INT8-convrot safetensors, VRAM-resident — the
+        # fast path at high resolution).
+        unet = str(req.get("unet") if req.get("unet") is not None
+                   else "gguf").strip().lower()
+        if unet == "int8":
+            if not a.unet_int8:
+                raise ValueError(
+                    "unet 'int8' requested but the server has no INT8 "
+                    "safetensors configured (--unet-int8 / "
+                    "diffusion_models/ltx-2.5-22b-distilled-transformer-"
+                    "comfy-int8-convrot.safetensors)"
+                )
+            unet_name, unet_class = a.unet_int8.name, "UNETLoader"
+        elif unet == "gguf":
+            unet_name, unet_class = a.unet_gguf.name, "UnetLoaderGGUF"
+        else:
+            raise ValueError("unet must be 'gguf' or 'int8'")
+
         prompt = str(req.get("prompt") or DEFAULT_PROMPT)
         negative_prompt = str(
             req.get("negative_prompt")
@@ -667,7 +707,8 @@ class VideoBackend:
 
         graph = build_graph(
             req_id=req_id,
-            unet_name=a.unet_gguf.name, clip_name=a.clip.name,
+            unet_name=unet_name, unet_class=unet_class,
+            clip_name=a.clip.name,
             video_vae_name=a.video_vae.name, audio_vae_name=a.audio_vae.name,
             upscaler_name=(a.upscaler.name if (a.upscaler and steps2 > 0)
                            else ""),
@@ -684,8 +725,9 @@ class VideoBackend:
         duration_sec = length / fps
         mode = "i2v" if image_name else "t2v"
         log(f"request {req_id}: {mode}, {width}x{height}, {length} frames "
-            f"({duration_sec:.2f}s) @ {fps:.0f} fps, steps={steps}+{steps2}, "
-            f"cfg={cfg}/{audio_cfg}, te={text_encoder_device}, seed={seed}")
+            f"({duration_sec:.2f}s) @ {fps:.0f} fps, unet={unet}, "
+            f"steps={steps}+{steps2}, cfg={cfg}/{audio_cfg}, "
+            f"te={text_encoder_device}, seed={seed}")
         t0 = time.monotonic()
         try:
             async with self.gen_lock:
@@ -717,7 +759,7 @@ class VideoBackend:
             "width": width, "height": height, "fps": int(fps) if fps == int(fps) else fps,
             "frames": length, "duration_sec": round(duration_sec, 3),
             "seed": seed, "steps": steps, "steps2": steps2, "upscale": upscale,
-            "cfg": cfg, "audio_cfg": audio_cfg,
+            "cfg": cfg, "audio_cfg": audio_cfg, "unet": unet,
             "mode": mode, "has_audio": True,
             "elapsed_sec": round(elapsed, 1),
             "model": body.get("model") or "ltx-2.5",
@@ -911,6 +953,10 @@ def build_parser() -> argparse.ArgumentParser:
                         default=Path("/opt/models"))
     parser.add_argument("--unet-gguf", type=str, required=True,
                         help="distilled LTX-2.5 GGUF (abs, or relative to --models-root)")
+    parser.add_argument("--unet-int8", type=str, default="",
+                        help="OPTIONAL: the Lightricks INT8-convrot distilled "
+                             "safetensors (abs, or relative) — enables "
+                             "request 'unet': 'int8' (VRAM-resident fast path)")
     parser.add_argument("--clip", type=str, required=True,
                         help="gemma4-12b-with-proj text encoder (abs, or relative)")
     parser.add_argument("--video-vae", type=str, required=True,
@@ -938,6 +984,7 @@ def main() -> None:
     args = build_parser().parse_args()
     args.models_root = args.models_root.resolve()
     args.unet_gguf = _resolve(args.unet_gguf, args.models_root)
+    args.unet_int8 = _resolve(args.unet_int8, args.models_root) if args.unet_int8 else None
     args.clip = _resolve(args.clip, args.models_root)
     args.video_vae = _resolve(args.video_vae, args.models_root)
     args.audio_vae = _resolve(args.audio_vae, args.models_root)

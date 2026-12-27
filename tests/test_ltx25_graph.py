@@ -48,7 +48,7 @@ def _load_server_module():
 _SERVER = _load_server_module()
 
 GRAPH_KWARGS = dict(
-    req_id="test00000001", unet_name="u.gguf",
+    req_id="test00000001", unet_name="u.gguf", unet_class="UnetLoaderGGUF",
     clip_name="gemma4-12b-with-proj.safetensors",
     video_vae_name="video-vae.safetensors",
     audio_vae_name="audio-vae.safetensors",
@@ -95,6 +95,19 @@ def test_official_two_stage_recipe_is_pinned():
     assert (decode["tile_size"], decode["overlap"],
             decode["temporal_size"], decode["temporal_overlap"]) == \
         (512, 64, 64, 16)
+
+
+def test_int8_loader_variant():
+    """'unet': 'int8' swaps the GGUF loader for the resident UNETLoader on
+    the INT8-convrot safetensors — everything downstream identical."""
+    g = _build(unet_name="ltx-2.5-22b-distilled-transformer-comfy-"
+                         "int8-convrot.safetensors", unet_class="UNETLoader")
+    unet = _find(g, "UNETLoader")
+    assert len(unet) == 1 and _find(g, "UnetLoaderGGUF") == []
+    assert unet[0][1]["weight_dtype"] == "default"
+    # the guider still consumes the same loader output slot
+    assert _find(g, "LTXVDualCFGGuider")[0][1]["model"] == \
+        [unet[0][0], 0]
 
 
 def test_official_two_stage_chain_shape():

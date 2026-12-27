@@ -219,6 +219,9 @@ def main():
                     default="all")
     ap.add_argument("--te-device", default="default",
                     help="text_encoder_device ('cpu' = RDNA3 workaround)")
+    ap.add_argument("--unet", default="gguf", choices=["gguf", "int8"],
+                    help="DiT loader: gguf (mmap'd Q6_K, default) or int8 "
+                         "(VRAM-resident safetensors fast path)")
     args = ap.parse_args()
     api = args.api.rstrip("/") + "/v1/video/generations"
     OUT_DIR.mkdir(parents=True, exist_ok=True)
@@ -234,6 +237,9 @@ def main():
             "prompt": RACE_PROMPT, "resolution": "720p", "duration": 8,
             "image": b64(pathlib.Path(RACE_FRAME))}, check=None),
     }
+    if args.unet != "gguf":
+        for t in takes.values():
+            t["request"]["unet"] = args.unet
     order = ["audio", "physics", "race"]
     if args.take != "all":
         order = [args.take]

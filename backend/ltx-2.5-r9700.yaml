@@ -69,6 +69,13 @@ command:
     - "/opt/models"
     - "--unet-gguf"
     - "ltx-2.5/distilled/ltx-2.5-22b-distilled-Q6_K.gguf"
+    # OPTIONAL fast path (request "unet": "int8"): the Lightricks INT8-
+    # convrot distilled DiT loads VRAM-resident via UNETLoader — no per-op
+    # GGUF dequant, several-fold faster steps at high resolution. ~20 GiB
+    # resident + activations is the tight case at the 2x refine; missing
+    # file = the field is disabled with a warning, gguf stays the default.
+    - "--unet-int8"
+    - "ltx-2.5/diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors"
     - "--clip"
     - "ltx-2.5/text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors"
     - "--video-vae"
