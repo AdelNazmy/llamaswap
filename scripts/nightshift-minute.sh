@@ -63,6 +63,15 @@ SHOTS = [
 
 seg_files = []
 for i, shot in enumerate(SHOTS):
+    f = OUT / f"nightshift-seg{i}.mp4"
+    # Resume support: a completed segment is kept (the Dec-27 run lost
+    # segment 1 to a GPU fault with segment 0 already rendered). Delete the
+    # seg file to re-render that segment.
+    if f.is_file() and f.stat().st_size > 0 \
+            and (OUT / f"nightshift-seg{i}.meta.json").is_file():
+        print(f"segment {i}: {f.name} exists — skipping (delete it to re-render)")
+        seg_files.append(f)
+        continue
     start = round(i * TRIM, 4)
     req = {
         "model": "ltx-2.5",

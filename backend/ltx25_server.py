@@ -606,6 +606,45 @@ class ComfyUI:
             self.proc.kill()
             self.proc.wait(timeout=10)
 
+    def alive(self) -> bool:
+        return self.proc is not None and self.proc.poll() is None
+
+    def ensure_alive(self) -> None:
+        """Restart the child if a previous request crashed it.
+
+        A GPU fault aborts ComfyUI dead ('Memory access fault by GPU
+        node-1 ... Page not present' killed it mid-request on Dec-27) and
+        every later request would otherwise 500 against the dead port.
+        poll() inside alive()/stop() reaps the zombie before relaunch.
+        """
+        if self.alive():
+            return
+        code = self.proc.returncode if self.proc is not None else None
+        log(f"ComfyUI child is dead (exit code {code}); restarting it")
+        self.stop()
+        self.start()
+        self.wait_ready()
+
+    async def free_models(self) -> None:
+        """Best-effort unload of resident models + VRAM release AFTER a take.
+
+        The Dec-27 fault pattern: the ~20 GiB DiT stayed resident for take
+        N, take N+1's AudioVAE load made ComfyUI evict it, and the DiT
+        reload hit 'Memory access fault ... Page not present' (aborting the
+        process). Starting every take from an EMPTY GPU — the state every
+        fresh-process load has already proven good — avoids that
+        evict-and-reload cycle at the cost of a DiT reload per take.
+        """
+        payload = {"unload_models": True, "free_memory": True}
+        try:
+            async with httpx.AsyncClient(base_url=self.base_url,
+                                         timeout=30.0) as c:
+                r = await c.post("/api/free", json=payload)
+                if r.status_code == 404:  # older builds: unprefixed route
+                    await c.post("/free", json=payload)
+        except httpx.HTTPError:
+            pass
+
     # -- prompt API helpers --------------------------------------------------
 
     async def clear_queue(self) -> None:
@@ -703,6 +742,9 @@ class VideoBackend:
         req = body.get("request")
         if not isinstance(req, dict):
             raise ValueError("request body must be a JSON object with a 'request' object")
+        # A previous take may have crashed ComfyUI (GPU fault) — revive the
+        # child BEFORE staging so this request hits a live server.
+        self.comfy.ensure_alive()
 
         # --- image (OPTIONAL: absent = text-to-video) ---
         image_name = None
@@ -883,6 +925,10 @@ class VideoBackend:
             f"({video_path.stat().st_size / 2**20:.1f} MiB mp4"
             + (f", audio {len(audio_bytes) / 2**20:.1f} MiB mp3"
                if audio_bytes is not None else "") + ")")
+        # Reset model state so the NEXT take starts from an empty GPU
+        # (avoids the evict-and-reload fault cycle between back-to-back
+        # takes; see ComfyUI.free_models).
+        await self.comfy.free_models()
         return {
             "video": base64.b64encode(video_bytes).decode(),
             "width": width, "height": height, "fps": int(fps) if fps == int(fps) else fps,
@@ -928,7 +974,19 @@ class VideoBackend:
             base_url=self.comfy.base_url, timeout=30.0,
         ) as client:
             while time.monotonic() < deadline:
-                resp = await client.get(f"/api/history/{prompt_id}")
+                try:
+                    resp = await client.get(f"/api/history/{prompt_id}")
+                except httpx.HTTPError as exc:
+                    if not self.comfy.alive():
+                        code = (self.comfy.proc.returncode
+                                if self.comfy.proc is not None else None)
+                        raise RuntimeError(
+                            "ComfyUI died mid-generation (exit code "
+                            f"{code}; a 'Memory access fault' in the role "
+                            "log means a GPU fault) — it restarts on the "
+                            "next request"
+                        ) from exc
+                    continue  # live server, transient hiccup: keep polling
                 if resp.status_code == 200:
                     hist = resp.json()
                     if prompt_id in hist:
@@ -1050,7 +1108,11 @@ async def tasks_run(request: Request):
         return oai_error(504, str(exc), "server_error")
     except Exception as exc:  # noqa: BLE001
         log(f"generation error: {exc!r}")
-        return oai_error(500, str(exc), "server_error")
+        # A bare str() can be EMPTY (ReadTimeout('') on a dead ComfyUI) —
+        # never send the caller a blank message.
+        return oai_error(500, str(exc) or repr(exc) or type(exc).__name__,
+                         "server_error")
+
     return result
 
 
