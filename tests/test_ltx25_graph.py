@@ -196,15 +196,17 @@ def test_stage2_noise_follows_the_request_seed():
 
 
 def test_separate_audio_splice_consumes_the_decoded_soundtrack():
-    """'separate_audio': true adds SaveAudioAdvanced on the audio decode
-    output — no extra sampling, the same soundtrack as the muxed mp4."""
+    """'separate_audio': true adds SaveAudioMP3 on the audio decode output —
+    no extra sampling, the same soundtrack as the muxed mp4. (Flat inputs:
+    SaveAudioAdvanced's DynamicCombo 'format' does not survive the API
+    prompt path on this ComfyUI build.)"""
     g = _build()
     (audio_dec_id, _) = _find(g, "LTXVAudioVAEDecode")[0]
     _SERVER.add_separate_audio_node(g, "reqabc123")
-    (save, inp) = _find(g, "SaveAudioAdvanced")[0]
+    (save, inp) = _find(g, "SaveAudioMP3")[0]
     assert inp["audio"] == [audio_dec_id, 0]
     assert inp["filename_prefix"].startswith("ltx25_audio/reqabc123")
-    assert inp["format"]["format"] == "mp3"
+    assert inp["quality"] == "V0"
 
 
 def test_duration_to_frames_rounds_and_clamps():

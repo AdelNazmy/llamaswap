@@ -417,15 +417,19 @@ def build_graph(*, req_id: str, unet_name: str, clip_name: str,
 
 
 def add_separate_audio_node(graph: dict[str, Any], req_id: str) -> None:
-    """Splice SaveAudioAdvanced onto the decoded soundtrack (mp3).
+    """Splice SaveAudioMP3 onto the decoded soundtrack.
 
     Called only for "separate_audio": true requests, after build_graph: the
     node reuses the audio decode output (node "32") — no extra compute.
+    SaveAudioMP3 (flat audio/filename_prefix/quality inputs) is used instead
+    of SaveAudioAdvanced: the DynamicCombo 'format' input does not survive
+    the API prompt path on this ComfyUI build (execute() receives no
+    'format' kwarg — TypeError, see the Dec-27 verification).
     """
-    graph["35"] = {"class_type": "SaveAudioAdvanced",
+    graph["35"] = {"class_type": "SaveAudioMP3",
                    "inputs": {"audio": ["32", 0],
                               "filename_prefix": f"ltx25_audio/{req_id}",
-                              "format": {"format": "mp3", "quality": "V0"}}}
+                              "quality": "V0"}}
 
 
 # ---------------------------------------------------------------------------
@@ -763,11 +767,21 @@ class VideoBackend:
                             return entry
                         if status == "error":
                             messages = (entry.get("status") or {}).get("messages") or []
-                            detail = "; ".join(
-                                str(m.get("data", {}).get("exception_message")
-                                    or m)
-                                for m in messages if m
-                            )
+                            # Status messages are ["execution_error", {...}]
+                            # PAIRS (or plain dicts on older builds) — handle
+                            # both, and never let formatting itself crash.
+                            parts = []
+                            for m in messages:
+                                data = m[1] if isinstance(m, list) and len(m) > 1 \
+                                    else (m if isinstance(m, dict) else {})
+                                if isinstance(data, dict):
+                                    parts.append(str(
+                                        data.get("exception_message")
+                                        or data.get("node_message")
+                                        or data))
+                                else:
+                                    parts.append(str(m))
+                            detail = "; ".join(parts)
                             raise RuntimeError(
                                 f"generation failed: {detail[:800] or 'unknown ComfyUI error'}"
                             )
@@ -790,6 +804,8 @@ class VideoBackend:
             return candidates[-1]
         # Fall back to whatever the history claims (subfolder variants).
         for node_out in (entry.get("outputs") or {}).values():
+            if not isinstance(node_out, dict):
+                continue  # some nodes emit list-shaped outputs
             for key in ("gifs", "videos", "audio"):
                 for item in node_out.get(key) or []:
                     sub = item.get("subfolder") or ""
