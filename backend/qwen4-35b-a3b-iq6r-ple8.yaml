@@ -23,7 +23,7 @@
 #     SIGKILL after the stop timeout. idle_unload_seconds: 0 keeps the
 #     fleet resident (its reload costs minutes, not seconds).
 name: qwen4-35b-a3b-iq6r-ple8
-description: "Qwen4 35B A3B IQ6R PLE8, Radiance, text chat 262k"
+description: "Qwen4 35B A3B IQ6R PLE8, Radiance, Vision 262k"
 command:
   binary: /opt/radiance/start_qwen4moeiq6r.sh
   args: []
