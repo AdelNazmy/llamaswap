@@ -232,6 +232,44 @@ def test_separate_audio_splice_consumes_the_decoded_soundtrack():
     assert inp["quality"] == "V0"
 
 
+def test_a2v_freezes_the_supplied_song():
+    """audio-to-video (lip sync): LoadAudio -> TrimAudioDuration ->
+    LTXVAudioVAEEncode -> SetLatentNoiseMask(SolidMask 0) freezes the song's
+    tokens; the mux uses the ORIGINAL waveform and NO audio decode runs."""
+    g = _build(audio_name="llamaswap_audio_test00000001.wav", audio_start=12.5)
+    trim = _find(g, "TrimAudioDuration")[0][1]
+    assert trim["start_index"] == 12.5
+    assert abs(trim["duration"] - 121 / 24) < 1e-9   # matches the video length
+    (enc_id, enc_in) = _find(g, "LTXVAudioVAEEncode")[0]
+    assert enc_in["audio"] == [_find(g, "TrimAudioDuration")[0][0], 0]
+    mask = _find(g, "SetLatentNoiseMask")[0][1]
+    assert _find(g, "SolidMask")[0][1]["value"] == 0.0
+    assert mask["samples"] == [enc_id, 0]
+    # stage-1 concat carries the FROZEN latent; stage-2 RE-MASKS the split
+    assert _find(g, "LTXVConcatAVLatent")[0][1]["audio_latent"] == \
+        [_find(g, "SetLatentNoiseMask")[0][0], 0]
+    assert _find(g, "LTXVConcatAVLatent")[1][1]["audio_latent"] == \
+        [_find(g, "SetLatentNoiseMask")[1][0], 0]
+    assert len(_find(g, "SetLatentNoiseMask")) == 2
+    # the mux takes the trimmed ORIGINAL waveform; no audio decode node
+    assert _find(g, "CreateVideo")[0][1]["audio"] == \
+        [_find(g, "TrimAudioDuration")[0][0], 0]
+    assert _find(g, "LTXVAudioVAEDecode") == []
+    # and there is no empty-audio latent in a2v
+    assert _find(g, "LTXVEmptyLatentAudio") == []
+
+
+def test_t2v_keeps_the_generated_audio_path():
+    """Without 'audio', the graph keeps the generated soundtrack: empty
+    audio latent -> sample -> audio decode -> mux, no a2v nodes."""
+    g = _build()
+    assert len(_find(g, "LTXVEmptyLatentAudio")) == 1
+    assert _find(g, "LoadAudio") == [] and _find(g, "TrimAudioDuration") == []
+    assert _find(g, "LTXVAudioVAEDecode")[0][1]["samples"] == \
+        [_find(g, "LTXVSeparateAVLatent")[-1][0], 1]
+    assert _find(g, "SetLatentNoiseMask") == []
+
+
 def test_duration_to_frames_rounds_and_clamps():
     """round(duration*fps) snapped DOWN to the 8k grid, min 8 frames, capped
     below MAX_FRAMES (whole seconds @ 24 fps land exactly on the grid)."""

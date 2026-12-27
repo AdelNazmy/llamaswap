@@ -186,6 +186,8 @@ def log(msg: str) -> None:
 
 _MAGIC = ((b"\x89PNG\r\n\x1a\n", ".png"), (b"\xff\xd8\xff", ".jpg"),
           (b"RIFF", ".webp"))
+_AUDIO_MAGIC = ((b"RIFF", ".wav"), (b"OggS", ".ogg"), (b"fLaC", ".flac"),
+                (b"ID3", ".mp3"), (b"\xff\xfb", ".mp3"), (b"\xff\xf3", ".mp3"))
 
 
 def _sniff_ext(data: bytes) -> str:
@@ -225,6 +227,43 @@ def _decode_image(value: Any) -> tuple[bytes, str]:
     if not data:
         raise ValueError("'image' decoded to zero bytes")
     return data, _sniff_ext(data)
+
+
+def _decode_audio(value: Any) -> tuple[bytes, str]:
+    """Resolve an audio request field (a2v / lip sync) to (bytes, ext)."""
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(
+            "'audio' must be a path visible inside this container, a data: "
+            "URL, or base64 (omit it entirely to let LTX compose the "
+            "soundtrack from the prompt)"
+        )
+    value = value.strip()
+    if value.startswith("data:"):
+        head, _, b64 = value.partition(",")
+        mime = head[5:].split(";")[0]
+        ext = {"audio/wav": ".wav", "audio/x-wav": ".wav",
+               "audio/mpeg": ".mp3", "audio/mp3": ".mp3",
+               "audio/flac": ".flac", "audio/ogg": ".ogg"}.get(mime, "")
+        try:
+            return base64.b64decode(b64, validate=True), ext
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError(f"'audio' data URL is not valid base64: {exc}")
+    candidate = Path(value)
+    if candidate.is_file():
+        return candidate.read_bytes(), candidate.suffix.lower()
+    try:
+        data = base64.b64decode(value, validate=True)
+    except Exception:  # noqa: BLE001
+        raise ValueError(
+            "'audio' is neither an existing file in this container, a "
+            "data: URL, nor valid base64"
+        )
+    if not data:
+        raise ValueError("'audio' decoded to zero bytes")
+    ext_ok = next((e for m, e in _AUDIO_MAGIC if data.startswith(m)), "")
+    if not ext_ok:
+        raise ValueError("'audio' bytes do not look like wav/mp3/flac/ogg")
+    return data, ext_ok
 
 
 def _resize_first_frame(data: bytes, longer: int) -> bytes:
@@ -288,7 +327,9 @@ def build_graph(*, req_id: str, unet_name: str, unet_class: str,
                 steps2: int, cfg: float, audio_cfg: float, seed: int,
                 image_name: Optional[str] = None,
                 image_strength: float = I2V_STAGE1_STRENGTH,
-                text_encoder_device: str = "default") -> dict[str, Any]:
+                text_encoder_device: str = "default",
+                audio_name: Optional[str] = None,
+                audio_start: float = 0.0) -> dict[str, Any]:
     """The official LTX-2.5 two-stage distilled graph (GGUF unet loader).
 
     ``image_name`` (staged file) switches to image-to-video: the first frame
@@ -340,9 +381,6 @@ def build_graph(*, req_id: str, unet_name: str, unet_class: str,
     g["9"] = {"class_type": "EmptyLTXVLatentVideo",
               "inputs": {"width": width, "height": height,
                          "length": length, "batch_size": 1}}
-    g["10"] = {"class_type": "LTXVEmptyLatentAudio",
-               "inputs": {"frames_number": length, "frame_rate": fps,
-                          "batch_size": 1, "audio_vae": ["4", 0]}}
 
     # First-frame conditioning (image-to-video): the template resizes the
     # longer edge to 1536 (done in this wrapper), LTXV-preprocesses it
@@ -361,10 +399,37 @@ def build_graph(*, req_id: str, unet_name: str, unet_class: str,
     else:
         stage1_video_ref = ["9", 0]
 
+    # Audio: GENERATED (LTXVEmptyLatentAudio — the model composes the
+    # soundtrack from the prompt) or SUPPLIED (audio-to-video / lip sync:
+    # LoadAudio -> TrimAudioDuration -> LTXVAudioVAEEncode ->
+    # SetLatentNoiseMask(SolidMask 0) FREEZES the song's tokens — the
+    # sampler leaves them untouched at every sigma, so the video moves to
+    # the music. The muxed soundtrack is the ORIGINAL waveform, never
+    # decoded from the latent (official A2V template behavior).
+    if audio_name is not None:
+        g["40"] = {"class_type": "LoadAudio", "inputs": {"audio": audio_name}}
+        g["41"] = {"class_type": "TrimAudioDuration",
+                   "inputs": {"audio": ["40", 0], "start_index": audio_start,
+                              "duration": length / fps}}
+        g["42"] = {"class_type": "LTXVAudioVAEEncode",
+                   "inputs": {"audio": ["41", 0], "audio_vae": ["4", 0]}}
+        g["43"] = {"class_type": "SolidMask",
+                   "inputs": {"value": 0.0, "width": 1024, "height": 1024}}
+        g["44"] = {"class_type": "SetLatentNoiseMask",
+                   "inputs": {"samples": ["42", 0], "mask": ["43", 0]}}
+        stage1_audio_ref = ["44", 0]           # frozen song latent
+        final_audio_ref = ["41", 0]            # ORIGINAL waveform for the mux
+    else:
+        g["10"] = {"class_type": "LTXVEmptyLatentAudio",
+                   "inputs": {"frames_number": length, "frame_rate": fps,
+                              "batch_size": 1, "audio_vae": ["4", 0]}}
+        stage1_audio_ref = ["10", 0]
+        final_audio_ref = None                 # filled after the last split
+
     # Stage 1: base resolution, 8-step distilled schedule.
     g["19"] = {"class_type": "LTXVConcatAVLatent",
                "inputs": {"video_latent": stage1_video_ref,
-                          "audio_latent": ["10", 0]}}
+                          "audio_latent": stage1_audio_ref}}
     g["11"] = {"class_type": "RandomNoise", "inputs": {"noise_seed": seed}}
     g["12"] = {"class_type": "KSamplerSelect",
                "inputs": {"sampler_name": "euler_ancestral"}}
@@ -397,9 +462,20 @@ def build_graph(*, req_id: str, unet_name: str, unet_class: str,
                                   "strength": I2V_STAGE2_STRENGTH,
                                   "bypass": False}}
             stage2_video_ref = ["24", 0]
+        # A2V: the stage-1 split's audio latent (the frozen song, carried
+        # through sampling) must be RE-MASKED with zeros before stage 2 —
+        # the sampler output does not carry noise masks, so stage 2 would
+        # otherwise re-noise the song from sigma 0.85. Official A2V
+        # template re-applies SolidMask(0) here.
+        if audio_name is not None:
+            g["45"] = {"class_type": "SetLatentNoiseMask",
+                       "inputs": {"samples": ["21", 1], "mask": ["43", 0]}}
+            stage2_audio_ref = ["45", 0]
+        else:
+            stage2_audio_ref = ["21", 1]
         g["25"] = {"class_type": "LTXVConcatAVLatent",
                    "inputs": {"video_latent": stage2_video_ref,
-                              "audio_latent": ["21", 1]}}
+                              "audio_latent": stage2_audio_ref}}
         g["26"] = {"class_type": "RandomNoise",
                    "inputs": {"noise_seed": (seed + 1) % (2 ** 64)}}
         g["27"] = {"class_type": "ManualSigmas",
@@ -418,16 +494,23 @@ def build_graph(*, req_id: str, unet_name: str, unet_class: str,
     else:
         video_ref, audio_ref = ["21", 0], ["21", 1]
 
-    # Decode + mux (the generated audio is ALWAYS in the mp4).
+    # Decode + mux: video always decodes from the latent. The soundtrack is
+    # GENERATED in t2v/i2v (LTXVAudioVAEDecode of the sampled audio latent —
+    # it IS always in the mp4) or SUPPLIED in a2v (the trimmed ORIGINAL
+    # waveform — no audio decode at all).
     g["31"] = {"class_type": "VAEDecodeTiled",
                "inputs": {"samples": video_ref, "vae": ["3", 0],
                           "tile_size": 512, "overlap": 64,
                           "temporal_size": 64, "temporal_overlap": 16}}
-    g["32"] = {"class_type": "LTXVAudioVAEDecode",
-               "inputs": {"samples": audio_ref, "audio_vae": ["4", 0]}}
+    if audio_name is None:
+        g["32"] = {"class_type": "LTXVAudioVAEDecode",
+                   "inputs": {"samples": audio_ref, "audio_vae": ["4", 0]}}
+        create_audio_ref = ["32", 0]
+    else:
+        create_audio_ref = final_audio_ref
     g["33"] = {"class_type": "CreateVideo",
                "inputs": {"images": ["31", 0], "fps": fps,
-                          "audio": ["32", 0]}}
+                          "audio": create_audio_ref}}
     g["34"] = {"class_type": "SaveVideo",
                "inputs": {"video": ["33", 0],
                           "filename_prefix": f"ltx25/{req_id}",
@@ -614,6 +697,15 @@ class VideoBackend:
             input_dir.mkdir(parents=True, exist_ok=True)
             image_name = _stage(img_bytes, img_ext, input_dir, req_id)
 
+        # --- audio (OPTIONAL: present = a2v / lip sync — the video moves
+        # to the supplied track, whose ORIGINAL waveform is muxed in) ---
+        audio_name = None
+        if req.get("audio") is not None and str(req.get("audio")).strip():
+            aud_bytes, aud_ext = _decode_audio(req["audio"])
+            input_dir = a.comfyui_dir / "input"
+            input_dir.mkdir(parents=True, exist_ok=True)
+            audio_name = _stage(aud_bytes, aud_ext, input_dir, req_id)
+
         width = int(req.get("width") or 0)
         height = int(req.get("height") or 0)
         resolution = str(req.get("resolution") or "").strip().lower()
@@ -713,6 +805,14 @@ class VideoBackend:
                                if req.get("image_strength") is not None
                                else I2V_STAGE1_STRENGTH)
         separate_audio = bool(req.get("separate_audio") or False)
+        audio_start = float(req.get("audio_start")
+                            if req.get("audio_start") is not None else 0.0)
+        if audio_name is not None and separate_audio:
+            # a2v muxes the ORIGINAL song segment — a standalone mp3 of the
+            # same audio is redundant; demux the mp4 if needed.
+            log("separate_audio ignored in a2v mode (the mp4 carries the "
+                "original supplied audio)")
+            separate_audio = False
 
         graph = build_graph(
             req_id=req_id,
@@ -727,12 +827,16 @@ class VideoBackend:
             seed=seed, image_name=image_name,
             image_strength=image_strength,
             text_encoder_device=text_encoder_device,
+            audio_name=audio_name, audio_start=audio_start,
         )
         if separate_audio:
             add_separate_audio_node(graph, req_id)
 
         duration_sec = length / fps
-        mode = "i2v" if image_name else "t2v"
+        if audio_name is not None:
+            mode = "a2v+i2v" if image_name else "a2v"
+        else:
+            mode = "i2v" if image_name else "t2v"
         log(f"request {req_id}: {mode}, {width}x{height}, {length} frames "
             f"({duration_sec:.2f}s) @ {fps:.0f} fps, unet={unet}, "
             f"steps={steps}+{steps2}, cfg={cfg}/{audio_cfg}, "
