@@ -739,7 +739,12 @@ async def _resolve_chat_model(
         roles = ["tts", "asr"]
         if settings.unload_on_music:
             roles.append("music")
-        if settings.unload_on_video:
+        # Render priority: the big-LLM path obeys the SAME video protection
+        # as the small-chat path (unload_video_on_llm, default False) — a
+        # loaded video model is never evicted by an LLM request, small or
+        # big. unload_on_video here governs only the video route's own
+        # pre-take eviction (it must keep clearing the GPU for a take).
+        if settings.unload_video_on_llm:
             roles.append("video")
         await asyncio.gather(*_conflicting_unloads(request, cfg, roles))
     # Image generation is the heaviest workload: stop the image server

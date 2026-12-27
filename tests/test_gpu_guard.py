@@ -298,3 +298,19 @@ def test_role_managers_skip_not_running():
     req = make_request(tts=tts)
     assert _conflicting_unloads(req, music_cfg, ["tts"]) == []
     assert tts.unloads == 0
+
+
+# --- render priority: an LLM may not evict a loaded video model ---------------
+
+
+def test_video_render_priority_defaults():
+    """Chat LLM requests (small and big) must not evict a loaded video
+    model by default — a take costs minutes of render and cannot be
+    resumed, while the chat LLM reloads in seconds once the lane idles.
+    The video route's own pre-take eviction stays enabled: a take needs
+    the GPU cleared (unload_on_video governs that direction only)."""
+    from app.config import Settings
+
+    s = Settings()
+    assert s.unload_video_on_llm is False
+    assert s.unload_on_video is True
