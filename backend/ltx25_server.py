@@ -258,14 +258,21 @@ def _stage(data: bytes, ext: str, input_dir: Path, req_id: str) -> str:
 # ---------------------------------------------------------------------------
 
 def duration_to_frames(duration: float, fps: float) -> int:
-    """Video frames for a duration request: round(duration * fps), clamped.
+    """Video frames for a duration request, snapped to the LTX-2.5 grid.
 
-    The official template computes length = fps*duration + 1 (5 s @ 24 fps ->
-    121); this returns the frame COUNT (121 - 1 = 120 rounds to 120) and the
-    graph adds the +1.
+    LTX-2.5 latents compress 8x temporally: a latent of t frames decodes to
+    ((t-1)*8)+1 pixel frames, so length must be 8k+1 and the frame COUNT a
+    multiple of 8 for the request to come out exact. The official template
+    computes length = fps*duration + 1 (5 s @ 24 fps -> 121) — that lands on
+    the grid for every whole-second duration at 24 fps (24 = 8*3); fractional
+    durations snap DOWN to the nearest multiple of 8 and the response's
+    duration_sec reports the real length. Minimum 9 frames (the i2v node's
+    floor), capped below MAX_FRAMES.
     """
     frames = int(round(float(duration) * float(fps)))
-    return max(9, min(frames, MAX_FRAMES - 1))
+    frames -= frames % 8  # snap down to the 8k grid (decode stays exact)
+    cap = (MAX_FRAMES - 2) // 8 * 8  # the cap must sit on the grid too
+    return max(8, min(frames, cap))
 
 
 def build_graph(*, req_id: str, unet_name: str, clip_name: str,

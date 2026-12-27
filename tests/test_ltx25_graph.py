@@ -208,10 +208,16 @@ def test_separate_audio_splice_consumes_the_decoded_soundtrack():
 
 
 def test_duration_to_frames_rounds_and_clamps():
-    """round(duration*fps), min 9 frames, capped below MAX_FRAMES."""
+    """round(duration*fps) snapped DOWN to the 8k grid, min 8 frames, capped
+    below MAX_FRAMES (whole seconds @ 24 fps land exactly on the grid)."""
     f = _SERVER.duration_to_frames
     assert f(5.0, 24) == 120
     assert f(8.0, 24) == 192
-    assert f(0.5, 24) == 12
-    assert f(0.1, 24) == 9          # clamped up to the model's minimum
-    assert f(999, 24) == _SERVER.MAX_FRAMES - 1  # clamped down
+    assert f(0.5, 24) == 8           # 12 -> snaps down to 8
+    assert f(0.1, 24) == 8           # clamped up to the floor
+    assert f(5.5, 24) == 128         # 132 -> snaps down to the grid
+    assert f(999, 24) == (481 - 2) // 8 * 8  # clamped down, still on-grid
+    # every snapped count decodes to exactly length = frames + 1 pixels
+    for frames in (120, 128, 192, f(999, 24)):
+        t = frames // 8 + 1
+        assert (t - 1) * 8 + 1 == frames + 1
