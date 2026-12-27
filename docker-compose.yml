@@ -1,3 +1,9 @@
+# llamaswap — one image, every backend. Project name pinned so deploys work
+# from ANY checkout (main or a worktree): compose otherwise derives the
+# project from the directory name, and a worktree dir with a dot or space
+# (ltx-2.5, "my branch") is an invalid project name.
+name: llamaswap
+
 services:
   llamaswap:
     image: llamaswap:local
