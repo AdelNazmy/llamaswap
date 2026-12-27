@@ -1,0 +1,23 @@
+{
+  "width": 1280,
+  "height": 704,
+  "fps": 24,
+  "frames": 193,
+  "duration_sec": 8.042,
+  "seed": 15210279827436851413,
+  "steps": 8,
+  "steps2": 0,
+  "upscale": false,
+  "cfg": 1.0,
+  "audio_cfg": 1.0,
+  "unet": "int8",
+  "mode": "t2v",
+  "has_audio": true,
+  "elapsed_sec": 305.9,
+  "model": "ltx-2.5",
+  "text_encoder_device": "default",
+  "wall_sec": 314.2,
+  "vram_peak_gib": 28.26,
+  "mp4": "/home/adnathan/orca/workspaces/llamaswap/ltx-2.5/data/ltx-2.5/physics.mp4",
+  "soundtrack": "/home/adnathan/orca/workspaces/llamaswap/ltx-2.5/data/ltx-2.5/physics.audio.mp3"
+}
