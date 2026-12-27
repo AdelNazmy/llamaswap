@@ -76,16 +76,22 @@ class Settings(BaseSettings):
     # default:
     #   * before loading the video server, stop the chat LLM, TTS/ASR,
     #     and embedding servers first to free the whole GPU
-    #   * before serving any chat request, stop the video server
     #   * before serving any TTS/ASR request, stop the video server
     #   * before serving any image or music request, stop the video server
     #     (and vice versa: an image/music load evicts the video server too,
     #     gated by LLAMASWAP_UNLOAD_ON_VIDEO — the same cross-role gating
     #     the image route uses for music)
+    # RENDER PRIORITY: a loaded video model is NOT evicted by chat LLM
+    # requests — small or big (both paths check unload_video_on_llm). A
+    # take costs minutes of render and cannot be resumed; a chat LLM
+    # reloads in seconds and simply fails with a 503 while the video lane
+    # holds the GPU, succeeding on retry after the lane idles out or is
+    # unloaded. Set LLAMASWAP_UNLOAD_VIDEO_ON_LLM=true to restore
+    # chat-eviction priority.
     # GPU-aware: every unload hits only servers sharing the incoming
     # model's meta.gpu_group (untagged = conflicts with everything).
     unload_on_video: bool = True
-    unload_video_on_llm: bool = True
+    unload_video_on_llm: bool = False
     unload_video_on_audio: bool = True
     unload_image_on_video: bool = True
     # The embedding server (role: embedding, e.g. octen-embedding) is

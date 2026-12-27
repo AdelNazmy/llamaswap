@@ -75,6 +75,12 @@ services:
         # or shell env (see the header + Dockerfile.video).
         TORCH_INDEX_URL: "${TORCH_INDEX_URL:-https://download.pytorch.org/whl/rocm7.2}"
         TORCH_SPEC: "${TORCH_SPEC:-torch==2.14.1+rocm7.2 torchvision==0.29.1+rocm7.2}"
+    volumes:
+      # LTX-2.5 weights (role ltx-2.5, ADDITIVE to wan-s2v-14b) live in the
+      # shared model root at /opt/models/ltx-2.5 (license-gated
+      # Lightricks/unsloth downloads — see backend/ltx-2.5-r9700.yaml for
+      # the hf CLI fetch) and ride the base /opt/models mount; the ltx25
+      # wrapper symlinks them into ComfyUI's model dirs at boot.
     depends_on:
       s2v-models-init:
         condition: service_completed_successfully
@@ -83,6 +89,12 @@ services:
       # minutes, not seconds — so video gets a 4-hour residency instead of
       # the 300 s global default.
       LLAMASWAP_IDLE_UNLOAD_VIDEO_SECONDS: "${LLAMASWAP_IDLE_UNLOAD_VIDEO_SECONDS:-14400}"
+      # Render priority: a chat request does NOT evict a video take
+      # mid-render (a Dec-27 segment take was killed this way mid-flight,
+      # 502-ing the caller). While a take holds the R9700 the chat LLM
+      # simply cannot load — chat yields, then reloads when the video lane
+      # idles out. Set true to give chat eviction priority again.
+      LLAMASWAP_UNLOAD_VIDEO_ON_LLM: "${LLAMASWAP_UNLOAD_VIDEO_ON_LLM:-false}"
     # ComfyUI/torch inference is single-process; 8 GiB of shared memory
     # keeps any tensor-board-style IPC off the 64 MiB default.
     shm_size: "8gb"

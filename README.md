@@ -708,6 +708,12 @@ configs expect it at `/opt/llama.cpp/build/bin/llama-server`.
 Prerequisites for both backends: git, cmake (≥ 3.13) and a C++17 compiler
 (`g++`/`clang++`).
 
+One heads-up: if you ever re-run `make` or `cmake --build` in
+`/opt/llama.cpp/build`, it will detect the missing binaries as out-of-date
+targets and rebuild them. You can configure the build with
+`-DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF`
+to only build the server/cli going forward.
+
 ### CUDA (NVIDIA)
 
 Install the [CUDA Toolkit](https://developer.nvidia.com/cuda-downloads)

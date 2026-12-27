@@ -633,6 +633,36 @@ if [ "$DO_UP" = 1 ] && [ "$DO_DOWNLOAD" = 1 ]; then
             echo "==> all required model weights present under $MODEL_ROOT"
         fi
     fi
+
+    # LTX-2.5 (role ltx-2.5, ADDITIVE to wan-s2v-14b): its weights are
+    # license-gated (LTX-2.x Community License accepted on the owner's HF
+    # account) so they are NOT in download-models.sh's aria2 bundles —
+    # they are fetched with the hf CLI. deploy.sh only WARNS when they are
+    # missing: the stack deploys fine without them and the other lanes are
+    # unaffected; the ltx-2.5 role fails its first load with a clear
+    # "model file not found" until the fetch runs.
+    if [ "$INCLUDE_VIDEO" = 1 ]; then
+        LTX_MISSING=
+        for f in \
+            distilled/ltx-2.5-22b-distilled-Q6_K.gguf \
+            text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors \
+            vae/ltx-2.5-video-vae-bf16.safetensors \
+            vae/ltx-2.5-audio-vae-bf16.safetensors \
+            latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors
+        do
+            [ -f "$MODEL_ROOT/ltx-2.5/$f" ] || LTX_MISSING="$LTX_MISSING $f"
+        done
+        if [ -n "$LTX_MISSING" ]; then
+            echo "==> warning: LTX-2.5 weights missing under $MODEL_ROOT/ltx-2.5" >&2
+            echo "    (role ltx-2.5 will fail its first load; wan-s2v-14b is unaffected)" >&2
+            echo "    fetch them with the hf CLI (gated repo — needs the owner's" >&2
+            echo "    accepted-license token; ~34 GiB total):" >&2
+            echo '      hf download unsloth/LTX-2.5-GGUF distilled/ltx-2.5-22b-distilled-Q6_K.gguf vae/ltx-2.5-audio-vae-bf16.safetensors latent_upscale_models/ltx-2.5-latent-spatial-upscaler-x2-bf16-1.0.safetensors LICENSE NOTICE --local-dir /opt/models/ltx-2.5' >&2
+            echo '      hf download Lightricks/LTX-2.5 text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors vae/ltx-2.5-video-vae-bf16.safetensors --local-dir /opt/models/ltx-2.5' >&2
+        else
+            echo "==> LTX-2.5 weights present under $MODEL_ROOT/ltx-2.5"
+        fi
+    fi
 fi
 
 # --- opencode integration ---------------------------------------------------

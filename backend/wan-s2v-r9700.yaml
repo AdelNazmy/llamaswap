@@ -87,6 +87,12 @@ command:
 host: 127.0.0.1
 port: 8115
 meta:
+  # Modelless /v1/video/generations requests land on the video model that
+  # pins meta.default: true — this one. Owned since the R9700 decision
+  # (2026-12-25/26, when this was the ONLY video lane); the flag now keeps
+  # that contract with ltx-2.5 configured alongside it (alphabetically
+  # first, it would otherwise capture modelless requests).
+  default: true
   # VRAM guard affinity: the R9700 — conflicts with the chat LLM resident
   # there (by design: loading video on the R9700 evicts it) but leaves
   # everything pinned to the 4070 Ti alone.
