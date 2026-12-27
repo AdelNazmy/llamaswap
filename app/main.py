@@ -2726,9 +2726,19 @@ refresh(); setInterval(refresh, 3000);
 </html>"""
 
 
+# The built dashboard page (dashboard/dist/index.html, one self-contained document) is served
+# from disk when the repo carries it; a runtime without the build falls back to the inline page.
+_DASHBOARD_BUILT_PATH = Path(__file__).resolve().parent.parent / "dashboard" / "dist" / "index.html"
+_DASHBOARD_BUILT: Optional[str] = None
+if _DASHBOARD_BUILT_PATH.is_file():
+    _DASHBOARD_BUILT = _DASHBOARD_BUILT_PATH.read_text(encoding="utf-8")
+
+
 @app.get("/")
 async def dashboard(request: Request):
-    """Tiny admin dashboard (HTML)."""
+    """Admin dashboard (the built page from dashboard/ when present, else the inline one)."""
+    if _DASHBOARD_BUILT is not None:
+        return Response(_DASHBOARD_BUILT, media_type="text/html; charset=utf-8")
     return Response(_DASHBOARD_HTML, media_type="text/html")
 
 
