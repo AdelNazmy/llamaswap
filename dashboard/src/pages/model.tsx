@@ -6,7 +6,7 @@ import { Empty, Kpi, Panel, StateDot, stateOf } from "@/components/bits"
 import { Button } from "@/components/ui/button"
 import { modelAction, type Metrics, type ModelEntry } from "@/lib/api"
 import { fDur, fNum, fSig } from "@/lib/format"
-import { CODE_STATE, useStore } from "@/lib/store"
+import { CODE_STATE, useStore, type RateStats } from "@/lib/store"
 import { useRange } from "@/lib/ui"
 import { EventFeed, ROLE_LABEL } from "@/pages/overview"
 
@@ -23,8 +23,8 @@ export function ModelPage({ id, model }: { id: string; model?: ModelEntry }) {
     { key: "tok_in:" + id, label: "Input" },
     { key: "tok_out:" + id, label: "Output" },
   ]
-  const tokIn = s.series.last("tok_in:" + id) ?? 0
-  const tokOut = s.series.last("tok_out:" + id) ?? 0
+  const tokIn = s.series.lastNonZero("tok_in:" + id) ?? 0
+  const tokOut = s.series.lastNonZero("tok_out:" + id) ?? 0
   const act = async (op: "load" | "unload") => {
     if (busy) return
     setBusy(op)
@@ -69,7 +69,10 @@ export function ModelPage({ id, model }: { id: string; model?: ModelEntry }) {
 
       <Panel title="Throughput" description="Tokens per second while this model serves"
         action={<span className="num text-xs text-muted-foreground">{fSig(tokIn)} in · {fSig(tokOut)} out /s</span>}>
-        <Chart data={s.series} version={s.version} lines={tokLines} range={range} fmt={(v) => fSig(v)} stack height={190} />
+        <div className="flex flex-col gap-2.5">
+          <Chart data={s.series} version={s.version} lines={tokLines} range={range} fmt={(v) => fSig(v)} stack height={190} />
+          <RateExtremes stats={s.rateStats.get(id)} lastPrefill={s.lastPrefill.get(id)} lastDecode={s.lastDecode.get(id)} />
+        </div>
       </Panel>
 
       <Panel title="State over time" description="This model's state across the time range">
@@ -96,6 +99,30 @@ function capsOf(m?: ModelEntry): string[] {
   if (!caps) return []
   if (Array.isArray(caps)) return caps.map(String)
   return Object.entries(caps as Record<string, unknown>).filter(([, v]) => v !== false).map(([k]) => k)
+}
+
+/** The per-request prefill/decode extremes the proxy has recorded, under the chart. */
+function RateExtremes({ stats, lastPrefill, lastDecode }: { stats?: RateStats; lastPrefill?: number; lastDecode?: number }) {
+  const shown: [string, number, number][] = []
+  if (stats && stats.pMax > 0) shown.push(["Prefill", stats.pMax, stats.pMin])
+  if (stats && stats.dMax > 0) shown.push(["Decoding", stats.dMax, stats.dMin])
+  if (shown.length === 0 && lastPrefill == null && lastDecode == null) return null
+  return (
+    <div className="flex flex-wrap items-baseline gap-x-6 gap-y-1 border-t pt-2.5 text-xs text-muted-foreground">
+      {lastPrefill != null && (
+        <span>Last prefill <span className="num text-foreground">{fNum(lastPrefill, 2)} t/s</span></span>
+      )}
+      {lastDecode != null && (
+        <span>Last decode <span className="num text-foreground">{fNum(lastDecode, 2)} t/s</span></span>
+      )}
+      {shown.map(([label, max, min]) => (
+        <span key={label}>
+          {label} <span className="num text-foreground">{fSig(max)}</span> peak · <span className="num text-foreground">{fSig(min)}</span> low tok/s
+        </span>
+      ))}
+      <span className="ml-auto">per request · since restart</span>
+    </div>
+  )
 }
 
 function counterFor(metrics: Metrics | null, id: string) {

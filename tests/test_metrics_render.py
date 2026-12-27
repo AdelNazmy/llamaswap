@@ -36,6 +36,7 @@ def _populated_metrics() -> Metrics:
     m.inc_context_trim("m", "trimmed")
     m.inc_tokens("m", "input", 10)
     m.token_baseline[("m", "output")] = 7
+    m.observe_token_rate("m", "input", 500.0)
     m.set_gauge("llamaswap_registered_models", 2.0)
     m.set_gauge("llamaswap_status", 0.0)
     return m
@@ -75,3 +76,39 @@ def test_session_and_install_series_coexist():
     lines = m.render().splitlines()
     assert ('llamaswap_tokens_session_total{model="m",direction="input"} 20') in lines
     assert ('llamaswap_tokens_total{model="m",direction="input"} 520') in lines
+
+
+def test_token_rate_extremes_render():
+    m = Metrics()
+    m.observe_token_rate("m", "input", 1981.8)
+    m.observe_token_rate("m", "input", 500.0)
+    m.observe_token_rate("m", "output", 61.9)
+    m.observe_token_rate("m", "output", 0)  # a missing timing is not a slow one
+    lines = m.render().splitlines()
+    assert ('llamaswap_token_rate_tps{model="m",direction="input",stat="max"} 1981.8') in lines
+    assert ('llamaswap_token_rate_tps{model="m",direction="input",stat="min"} 500.0') in lines
+    assert ('llamaswap_token_rate_tps{model="m",direction="output",stat="max"} 61.9') in lines
+    assert ('llamaswap_token_rate_tps{model="m",direction="output",stat="min"} 61.9') in lines
+    assert "# TYPE llamaswap_token_rate_tps gauge" in "\n".join(lines)
+
+
+def test_last_decode_tps_tracks_latest_output_rate():
+    m = Metrics()
+    m.observe_token_rate("m", "input", 1981.8)  # prefill never sets last decode
+    assert m.last_decode_tps == {}
+    m.observe_token_rate("m", "output", 61.9)
+    m.observe_token_rate("m", "output", 46.5)
+    assert m.last_decode_tps == {"m": 46.5}
+    lines = m.render().splitlines()
+    assert 'llamaswap_last_decode_tps{model="m"} 46.50' in lines
+
+
+def test_last_prefill_tps_tracks_latest_input_rate():
+    m = Metrics()
+    m.observe_token_rate("m", "output", 61.9)  # decode never sets last prefill
+    assert m.last_prefill_tps == {}
+    m.observe_token_rate("m", "input", 1981.8)
+    m.observe_token_rate("m", "input", 1476.4)
+    assert m.last_prefill_tps == {"m": 1476.4}
+    lines = m.render().splitlines()
+    assert 'llamaswap_last_prefill_tps{model="m"} 1476.40' in lines

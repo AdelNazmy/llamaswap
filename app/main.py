@@ -2882,8 +2882,16 @@ if _DASHBOARD_BUILT_PATH.is_file():
 async def dashboard(request: Request):
     """Admin dashboard (the built page from dashboard/ when present, else the inline one)."""
     if _DASHBOARD_BUILT is not None:
-        return Response(_DASHBOARD_BUILT, media_type="text/html; charset=utf-8")
-    return Response(_DASHBOARD_HTML, media_type="text/html")
+        return Response(
+            _DASHBOARD_BUILT,
+            media_type="text/html; charset=utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
+    return Response(
+        _DASHBOARD_HTML,
+        media_type="text/html",
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @app.exception_handler(UnknownModelError)

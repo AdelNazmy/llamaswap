@@ -46,6 +46,16 @@ class Metrics:
         # of token_baseline, loaded from the SQLite store at startup.
         self.tokens: DefaultDict[Tuple[str, str], int] = defaultdict(int)
         self.token_baseline: DefaultDict[Tuple[str, str], int] = defaultdict(int)
+        # (model, direction) -> highest / lowest per-request tok/s a backend
+        # reported for this proxy run (direction=input prefill, output
+        # decode). Zeros never seed an entry: a missing timing is not a
+        # slow one.
+        self.rate_max: dict[Tuple[str, str], float] = {}
+        self.rate_min: dict[Tuple[str, str], float] = {}
+        # model -> the prefill / decode tok/s of its latest request, as the
+        # backend reported it (prompt_per_second / predicted_per_second).
+        self.last_prefill_tps: dict[str, float] = {}
+        self.last_decode_tps: dict[str, float] = {}
         # gauges (set externally by main.py)
         self.gauges: dict[str, float] = {}
 
@@ -78,6 +88,21 @@ class Metrics:
     def inc_tokens(self, model: str, direction: str, tokens: int) -> None:
         if tokens > 0:
             self.tokens[(model, direction)] += tokens
+
+    def observe_token_rate(self, model: str, direction: str, tps: float) -> None:
+        """Fold one backend-reported per-request rate into the min/max."""
+        if not isinstance(tps, (int, float)) or not tps > 0:
+            return
+        key = (model, direction)
+        if tps > self.rate_max.get(key, 0.0):
+            self.rate_max[key] = float(tps)
+        lo = self.rate_min.get(key)
+        if lo is None or tps < lo:
+            self.rate_min[key] = float(tps)
+        if direction == "output":
+            self.last_decode_tps[model] = float(tps)
+        elif direction == "input":
+            self.last_prefill_tps[model] = float(tps)
 
     def set_gauge(self, name: str, value: float) -> None:
         self.gauges[name] = value
@@ -177,6 +202,36 @@ class Metrics:
               "in SQLite; includes the current session): direction=input "
               "(prompt) or output (completion).",
               "counter", family)
+
+        rows = [(key, value, "max") for key, value in self.rate_max.items()] + \
+               [(key, value, "min") for key, value in self.rate_min.items()]
+        family = [
+            f'llamaswap_token_rate_tps{{model="{m}",direction="{d}",stat="{s}"}} {v:.1f}'
+            for (m, d), v, s in sorted(rows, key=lambda r: (r[0], r[2]))
+        ]
+        flush("llamaswap_token_rate_tps",
+              "Per-request token rates backends reported since proxy start: "
+              "direction=input (prefill/prompt eval) or output (decode); "
+              "stat=max highest, stat=min lowest observed request.",
+              "gauge", family)
+
+        family = [
+            f'llamaswap_last_decode_tps{{model="{m}"}} {v:.2f}'
+            for m, v in sorted(self.last_decode_tps.items())
+        ]
+        flush("llamaswap_last_decode_tps",
+              "Decode tok/s of the model's latest request, as the backend "
+              "reported it (predicted_per_second).",
+              "gauge", family)
+
+        family = [
+            f'llamaswap_last_prefill_tps{{model="{m}"}} {v:.2f}'
+            for m, v in sorted(self.last_prefill_tps.items())
+        ]
+        flush("llamaswap_last_prefill_tps",
+              "Prefill (prompt eval) tok/s of the model's latest request, as "
+              "the backend reported it (prompt_per_second).",
+              "gauge", family)
 
         # gauges (set externally by main.py)
         for name, value in sorted(self.gauges.items()):

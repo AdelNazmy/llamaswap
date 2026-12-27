@@ -40,12 +40,25 @@ export class Series {
     if (a) for (let i = a.length - 1; i >= 0 && i >= a.length - within; --i) if (a[i] !== null) return a[i]
     return null
   }
+  /** The latest nonzero value among the last `within` samples, so a tile holds
+   *  the rate of the most recent activity instead of dropping to the zero an
+   *  unchanged counter differences to. */
+  lastNonZero(k: string, within = 60): number | null {
+    const a = this.c.get(k)
+    if (a) for (let i = a.length - 1; i >= 0 && i >= a.length - within; --i) if (a[i]) return a[i]
+    return null
+  }
   get end(): number { return this.t.length ? this.t[this.t.length - 1] : 0 }
 }
 
 // The proxy's model states, as the strip's codes: stopped, loading, ready, failed.
 export const STATE_CODE: Record<string, number> = { stopped: 0, loading: 1, ready: 2, failed: 3 }
 export const CODE_STATE: Record<number, string> = Object.fromEntries(Object.entries(STATE_CODE).map(([k, v]) => [v, k]))
+
+/** A model's per-request rate extremes as the last scrape carried them:
+ *  prefill (p) and decode (d), each as highest (Max) and lowest (Min) tok/s
+ *  a backend reported since proxy start. Zero means none seen yet. */
+export interface RateStats { pMax: number; pMin: number; dMax: number; dMin: number }
 
 // Which chart class a request route belongs to; everything else the proxy serves is misc.
 const CLASSES: [string, (route: string) => boolean][] = [
@@ -54,6 +67,9 @@ const CLASSES: [string, (route: string) => boolean][] = [
   ["media", (r) => /^\/v1\/(audio|images|video)\//.test(r)],
 ]
 const routeClass = (route: string) => CLASSES.find(([_, hit]) => hit(route))?.[0] ?? "misc"
+
+// The token metric's direction label is input/output; the series and every page say in/out.
+const TOKEN_DIR: Record<string, string> = { input: "in", output: "out" }
 
 type Listener = () => void
 
@@ -64,6 +80,11 @@ class Store {
   registry: RegistryInfo | null = null
   /** Cumulative counters as the latest scrape carried them, for the tables. */
   metrics: Metrics | null = null
+  /** Per-model per-request rate extremes (prefill/decode, max/min), from the latest scrape. */
+  rateStats = new Map<string, RateStats>()
+  /** The latest request's prefill / decode tok/s per model, as the backend reported them. */
+  lastPrefill = new Map<string, number>()
+  lastDecode = new Map<string, number>()
   events: LsEvent[] = []
   /** Seconds the last successful load of a model took, as its load event said. */
   lastLoad = new Map<string, number>()
@@ -160,7 +181,7 @@ class Store {
     const at = Date.now() / 1000
     const tokens = new Map<string, number>()
     for (const s of metrics.get("llamaswap_tokens_session_total") ?? []) {
-      const model = s.labels.model, dir = s.labels.direction
+      const model = s.labels.model, dir = TOKEN_DIR[s.labels.direction ?? ""]
       if (model && dir) tokens.set(dir + ":" + model, s.value)
     }
     const reqs = new Map<string, number>()
@@ -172,6 +193,26 @@ class Store {
       const k = (s.labels.status && Number(s.labels.status) >= 400 ? "err" : routeClass(route))
       reqs.set(k, (reqs.get(k) ?? 0) + s.value)
     }
+    // Per-request rate extremes, as the proxy's gauges carried them.
+    const rateStats = new Map<string, RateStats>()
+    for (const s of metrics.get("llamaswap_token_rate_tps") ?? []) {
+      const model = s.labels.model
+      if (!model) continue
+      let e = rateStats.get(model)
+      if (!e) { e = { pMax: 0, pMin: 0, dMax: 0, dMin: 0 }; rateStats.set(model, e) }
+      const isMax = s.labels.stat === "max"
+      if (s.labels.direction === "input") { if (isMax) e.pMax = s.value; else e.pMin = s.value }
+      else { if (isMax) e.dMax = s.value; else e.dMin = s.value }
+    }
+    this.rateStats = rateStats
+    const lastDecode = new Map<string, number>()
+    for (const s of metrics.get("llamaswap_last_decode_tps") ?? [])
+      if (s.labels.model) lastDecode.set(s.labels.model, s.value)
+    this.lastDecode = lastDecode
+    const lastPrefill = new Map<string, number>()
+    for (const s of metrics.get("llamaswap_last_prefill_tps") ?? [])
+      if (s.labels.model) lastPrefill.set(s.labels.model, s.value)
+    this.lastPrefill = lastPrefill
     let inTot = 0, outTot = 0
     for (const [k, v] of tokens) {
       if (k.startsWith("in:")) inTot += v

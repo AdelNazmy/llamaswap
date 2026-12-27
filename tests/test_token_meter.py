@@ -28,7 +28,7 @@ def sse(obj) -> bytes:
     return b"data: " + json.dumps(obj).encode() + b"\n\n"
 
 
-def chunk(delta, finish=None, usage=None):
+def chunk(delta, finish=None, usage=None, timings=None):
     obj = {
         "id": "c1",
         "object": "chat.completion.chunk",
@@ -37,6 +37,8 @@ def chunk(delta, finish=None, usage=None):
     }
     if usage is not None:
         obj["usage"] = usage
+    if timings is not None:
+        obj["timings"] = timings
     return obj
 
 
@@ -139,6 +141,67 @@ def test_completion_prompt_body_counted(recorded):
     _count_response_tokens("m", body, data)
     assert 80 <= m.tokens[("m", "input")] <= 140
     assert m.tokens[("m", "output")] > 0
+
+
+def test_stream_timings_recorded(recorded):
+    """llama.cpp-style engines put the request's rates on the final chunk."""
+    m, _ = recorded
+    meter = StreamTokenMeter("m", CHAT_BODY)
+    meter.feed(
+        sse(chunk({"content": "hello"}))
+        + sse(chunk({}, finish="stop", timings={
+            "prompt_per_second": 1981.8, "predicted_per_second": 61.9}))
+        + b"data: [DONE]\n\n"
+    )
+    meter.finish()
+    assert m.rate_max == {("m", "input"): 1981.8, ("m", "output"): 61.9}
+    assert m.rate_min == m.rate_max
+
+
+def test_stream_usage_embedded_rates_recorded(recorded):
+    """exl3-style engines ride the rates inside the usage object."""
+    m, _ = recorded
+    meter = StreamTokenMeter("m", CHAT_BODY)
+    meter.feed(sse(chunk({}, finish="stop", usage={
+        "prompt_tokens": 100, "completion_tokens": 10,
+        "prompt_tokens_per_sec": 900.0, "completion_tokens_per_sec": 40.0})))
+    meter.finish()
+    assert m.rate_max == {("m", "input"): 900.0, ("m", "output"): 40.0}
+
+
+def test_rate_extremes_fold_across_requests(recorded):
+    m, _ = recorded
+    for tps in ((1000.0, 50.0), (500.0, 70.0)):
+        meter = StreamTokenMeter("m", CHAT_BODY)
+        meter.feed(sse(chunk({}, finish="stop", timings={
+            "prompt_per_second": tps[0], "predicted_per_second": tps[1]})))
+        meter.finish()
+    assert m.rate_max == {("m", "input"): 1000.0, ("m", "output"): 70.0}
+    assert m.rate_min == {("m", "input"): 500.0, ("m", "output"): 50.0}
+
+
+def test_non_streaming_timings_recorded(recorded):
+    m, _ = recorded
+    data = {
+        "choices": [{"message": {"role": "assistant", "content": "ok"},
+                     "finish_reason": "stop"}],
+        "usage": {"prompt_tokens": 33, "completion_tokens": 4},
+        "timings": {"prompt_per_second": 1944.2, "predicted_per_second": 60.3},
+    }
+    _count_response_tokens("m", CHAT_BODY, data)
+    assert m.rate_max == {("m", "input"): 1944.2, ("m", "output"): 60.3}
+
+
+def test_zero_and_missing_rates_ignored(recorded):
+    m, _ = recorded
+    meter = StreamTokenMeter("m", CHAT_BODY)
+    meter.feed(sse(chunk({}, finish="stop", timings={
+        "prompt_per_second": 0, "predicted_per_second": None})))
+    meter.finish()
+    _count_response_tokens("m", CHAT_BODY, {"timings": {}})
+    _count_response_tokens("m", CHAT_BODY, "not a dict body")
+    assert m.rate_max == {}
+    assert m.rate_min == {}
 
 
 def test_render_session_and_install_metrics():

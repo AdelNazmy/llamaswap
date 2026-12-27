@@ -37,13 +37,13 @@ export function Overview() {
   const models = s.models
   const ready = roleSnapshots(live).filter(([, , st]) => st.state === "ready")
   const failed = roleSnapshots(live).filter(([, , st]) => st.state === "failed")
-  const tokIn = s.series.last("tok_in") ?? 0
-  const tokOut = s.series.last("tok_out") ?? 0
-  const gen = s.series.last("req:gen") ?? 0
-  const media = s.series.last("req:media") ?? 0
-  const embed = s.series.last("req:embed") ?? 0
-  const misc = s.series.last("req:misc") ?? 0
-  const errs = s.series.last("req:err") ?? 0
+  const tokIn = s.series.lastNonZero("tok_in") ?? 0
+  const tokOut = s.series.lastNonZero("tok_out") ?? 0
+  const gen = s.series.lastNonZero("req:gen") ?? 0
+  const media = s.series.lastNonZero("req:media") ?? 0
+  const embed = s.series.lastNonZero("req:embed") ?? 0
+  const misc = s.series.lastNonZero("req:misc") ?? 0
+  const errs = s.series.lastNonZero("req:err") ?? 0
   const served = gen + media + embed + misc
   const vramMb = s.registry?.llm_vram_mb
   const [vv, vu] = bytesParts(vramMb ? vramMb * 1024 * 1024 : null)
@@ -167,18 +167,20 @@ function ModelsTable({ s }: { s: ReturnType<typeof useStore> }) {
           <TableHead className="text-right">Loads</TableHead>
           <TableHead className="text-right">Unloads</TableHead>
           <TableHead className="text-right">Failures</TableHead>
-          <TableHead className="pr-4 text-right">Last load</TableHead>
+          <TableHead className="text-right">Last load</TableHead>
+          <TableHead className="text-right">Prefill t/s</TableHead>
+          <TableHead className="text-right">Decode t/s</TableHead>
           <TableHead className="pr-4 text-right">Actions</TableHead>
         </TableRow>
       </TableHeader>
       <TableBody>
-        {models.map((m) => <ModelRow key={m.id} m={m} c={counts.get(m.id)} lastLoad={s.lastLoad.get(m.id)} />)}
+        {models.map((m) => <ModelRow key={m.id} m={m} c={counts.get(m.id)} lastLoad={s.lastLoad.get(m.id)} prefill={s.lastPrefill.get(m.id)} decode={s.lastDecode.get(m.id)} />)}
       </TableBody>
     </Table>
   )
 }
 
-function ModelRow({ m, c, lastLoad }: { m: ModelEntry; c?: { loads: number; unloads: number; failures: number }; lastLoad?: number }) {
+function ModelRow({ m, c, lastLoad, prefill, decode }: { m: ModelEntry; c?: { loads: number; unloads: number; failures: number }; lastLoad?: number; prefill?: number; decode?: number }) {
   const [busy, setBusy] = useState<"load" | "unload" | null>(null)
   const act = async (op: "load" | "unload") => {
     if (busy) return
@@ -206,6 +208,8 @@ function ModelRow({ m, c, lastLoad }: { m: ModelEntry; c?: { loads: number; unlo
       <TableCell className="num text-right">{c ? fNum(c.unloads) : "–"}</TableCell>
       <TableCell className="num text-right">{c?.failures ? <span className="text-bad">{fNum(c.failures)}</span> : c ? "0" : "–"}</TableCell>
       <TableCell className="num pr-0 text-right">{lastLoad != null ? fDur(lastLoad) : "–"}</TableCell>
+      <TableCell className="num text-right">{prefill != null ? fNum(prefill, 2) : "–"}</TableCell>
+      <TableCell className="num text-right">{decode != null ? fNum(decode, 2) : "–"}</TableCell>
       <TableCell className="pr-4 text-right" onClick={(e) => e.stopPropagation()}>
         <div className="inline-flex justify-end gap-1.5">
           <Button variant="outline" size="sm" className="h-7 px-2.5 text-xs" disabled={busy !== null || m.state === "ready" || m.state === "loading"} onClick={() => act("load")}>Load</Button>

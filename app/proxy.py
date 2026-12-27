@@ -332,6 +332,39 @@ def _record_usage(model: str, prompt: int, completion: int) -> None:
         token_store.add(model, "output", completion)
 
 
+def _positive(value: Any) -> Optional[float]:
+    return float(value) if isinstance(value, (int, float)) and value > 0 else None
+
+
+def _response_rates(data: Any) -> Tuple[Optional[float], Optional[float]]:
+    """(prefill, decode) tok/s a backend reported for one response, if any.
+
+    llama.cpp-style engines carry a top-level ``timings`` object
+    (prompt_per_second / predicted_per_second); exl3-style engines nest
+    prompt_tokens_per_sec / completion_tokens_per_sec inside ``usage``.
+    """
+    timings = data.get("timings") if isinstance(data, dict) else None
+    usage = data.get("usage") if isinstance(data, dict) else None
+    prefill = decode = None
+    if isinstance(timings, dict):
+        prefill = _positive(timings.get("prompt_per_second"))
+        decode = _positive(timings.get("predicted_per_second"))
+    if isinstance(usage, dict):
+        if prefill is None:
+            prefill = _positive(usage.get("prompt_tokens_per_sec"))
+        if decode is None:
+            decode = _positive(usage.get("completion_tokens_per_sec"))
+    return prefill, decode
+
+
+def _record_rates(model: str, data: Any) -> None:
+    prefill, decode = _response_rates(data)
+    if prefill is not None:
+        metrics.observe_token_rate(model, "input", prefill)
+    if decode is not None:
+        metrics.observe_token_rate(model, "output", decode)
+
+
 def _count_response_tokens(model: str, body: Any, data: Any) -> None:
     """Count one non-streaming chat/completion response."""
     obj = _body_obj(body)
@@ -347,6 +380,7 @@ def _count_response_tokens(model: str, body: Any, data: Any) -> None:
     if completion <= 0:
         completion = estimate_tokens(data.get("choices"))
     _record_usage(model, prompt, completion)
+    _record_rates(model, data)
 
 
 class StreamTokenMeter:
@@ -362,6 +396,7 @@ class StreamTokenMeter:
         self._model = model
         self._buf = b""
         self._usage: Optional[Tuple[int, int]] = None
+        self._rates: Optional[Tuple[Optional[float], Optional[float]]] = None
         self._out = 0
         obj = _body_obj(body)
         self._input = _request_input_estimate(obj) if obj else 0
@@ -382,12 +417,28 @@ class StreamTokenMeter:
                 continue
             if not isinstance(obj, dict):
                 continue
+            # The final chunk's timings (llama.cpp style) carry the
+            # request's real per-phase rates; keep the last one seen.
+            timings = obj.get("timings")
+            if isinstance(timings, dict):
+                self._rates = (
+                    _positive(timings.get("prompt_per_second")),
+                    _positive(timings.get("predicted_per_second")),
+                )
             usage = obj.get("usage")
             if isinstance(usage, dict):
                 prompt = _int_or_zero(usage.get("prompt_tokens"))
                 completion = _int_or_zero(usage.get("completion_tokens"))
                 if prompt > 0 or completion > 0:
                     self._usage = (prompt, completion)
+                if self._rates is None and (
+                        usage.get("prompt_tokens_per_sec") is not None
+                        or usage.get("completion_tokens_per_sec") is not None):
+                    # exl3 style: the rates ride in the usage object.
+                    self._rates = (
+                        _positive(usage.get("prompt_tokens_per_sec")),
+                        _positive(usage.get("completion_tokens_per_sec")),
+                    )
                 continue
             for choice in obj.get("choices") or []:
                 if not isinstance(choice, dict):
@@ -415,6 +466,11 @@ class StreamTokenMeter:
             _record_usage(self._model, self._usage[0], self._usage[1])
         else:
             _record_usage(self._model, self._input, self._out)
+        if self._rates is not None:
+            if self._rates[0] is not None:
+                metrics.observe_token_rate(self._model, "input", self._rates[0])
+            if self._rates[1] is not None:
+                metrics.observe_token_rate(self._model, "output", self._rates[1])
 
 
 def _stream_token_meter(model: str, body: Any) -> Optional[StreamTokenMeter]:
