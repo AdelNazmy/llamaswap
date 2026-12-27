@@ -17,6 +17,8 @@ script_scarlette.wav
 # token usage totals (runtime state)
 data/*.db
 data/*.db-*
+# admin-page runtime switches (data/runtime-settings.json) — machine state
+data/*.json
 backlog/
 
 # ROCm runtime closure staged by scripts/stamp-rocm-closure.sh (build context)
