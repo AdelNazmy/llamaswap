@@ -29,13 +29,15 @@ const range = store<number>(RANGES.some(([s]) => s === stored) ? stored : 300)
 export function setRange(s: number) { write("llamaswap.range", String(s)); range.set(s) }
 export const useRange = () => useSyncExternalStore(range.subscribe, range.get)
 
-export interface Route { model: string | null }
+export interface Route { view: "overview" | "model" | "admin"; model: string | null }
 function parse(): Route {
+  if (location.hash.startsWith("#/admin")) return { view: "admin", model: null }
   const m = /^#\/m\/(.+)/.exec(location.hash)
-  return { model: m ? decodeURIComponent(m[1]) : null }
+  return { view: m ? "model" : "overview", model: m ? decodeURIComponent(m[1]) : null }
 }
 let current = parse()
 const routeSubs = new Set<() => void>()
 window.addEventListener("hashchange", () => { current = parse(); routeSubs.forEach((f) => f()) })
 export const useRoute = () => useSyncExternalStore((f) => { routeSubs.add(f); return () => { routeSubs.delete(f) } }, () => current)
 export const hrefOf = (model: string | null) => (model === null ? "#/" : "#/m/" + encodeURIComponent(model))
+export const ADMIN_HREF = "#/admin"

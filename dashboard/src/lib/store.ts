@@ -165,7 +165,7 @@ class Store {
     }
     const reqs = new Map<string, number>()
     // The routes the page itself polls never count: its own traffic would otherwise be the chart.
-    const SELF = new Set(["/v1/models", "/api/v1/models", "/v1/registry/info", "/v1/events", "/v1/model/info"])
+    const SELF = new Set(["/v1/models", "/api/v1/models", "/v1/registry/info", "/v1/registry/reload", "/v1/events", "/v1/model/info", "/admin/settings", "/admin/settings/reset"])
     for (const s of metrics.get("llamaswap_http_requests_total") ?? []) {
       const route = s.labels.route
       if (!route || SELF.has(route) || route === "/health" || route === "/metrics" || route === "/" || route === "/favicon.ico" || route === "/docs") continue

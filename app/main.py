@@ -93,7 +93,19 @@ from . import ollama as ollama_api
 from .events import bus
 from .metrics import metrics
 from .server_manager import RoleServerLoadError, RoleServerManager
-from .config import Settings, get_settings
+from .config import (
+    RUNTIME_EDITABLE,
+    SETTING_SPECS,
+    Settings,
+    coerce_override,
+    env_baseline,
+    get_settings,
+    load_runtime_overrides,
+    overrides_path,
+    persist_runtime_overrides,
+    runtime_overrides,
+    set_runtime_overrides,
+)
 from .embedding_manager import EmbeddingLoadError, EmbeddingManager
 from .process_manager import ModelLoadError, ProcessManager
 from .proxy import (
@@ -231,7 +243,14 @@ def _runtime_state(request: Request, entry: dict) -> dict:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    # Runtime overrides (saved by the admin dashboard) layer over the env
+    # before anything reads a switch; invalid entries are skipped with a log.
+    applied = load_runtime_overrides()
     settings = get_settings()
+    if applied:
+        logger.info(
+            "applied %d runtime override(s) from %s", applied, overrides_path()
+        )
     logging.basicConfig(level=settings.log_level.upper())
     if settings.log_json:
         formatter: logging.Formatter = _JsonFormatter()
@@ -543,6 +562,131 @@ async def registry_info(request: Request):
         "warnings": registry.warnings,
         "degraded": registry.degraded,
     }
+
+
+# ---------------------------------------------------------------------------
+# Runtime settings (the admin dashboard's switches)
+# ---------------------------------------------------------------------------
+# GET/PUT /admin/settings change switches while the proxy runs, so a
+# deployment no longer edits env vars and recreates the container. Values
+# persist to a JSON file (data/runtime-settings.json by default, on the
+# compose files' data volume) and are re-applied at boot.
+
+_ROLE_IDLE_FIELD = {
+    "llm": "idle_unload_seconds",
+    "tts": "idle_unload_audio_seconds",
+    "asr": "idle_unload_audio_seconds",
+    "image": "idle_unload_image_seconds",
+    "music": "idle_unload_music_seconds",
+    "video": "idle_unload_video_seconds",
+}
+
+
+def _effective_idle(settings: Settings, role: str) -> float:
+    """The idle window a role's manager should run with: the role's
+    override when set, else the chat value (mirrors the boot logic)."""
+    value = getattr(settings, _ROLE_IDLE_FIELD[role])
+    return settings.idle_unload_seconds if value is None else value
+
+
+def _apply_runtime_settings(app: FastAPI) -> None:
+    """Push the current Settings layer into everything that snapshots it:
+    app.state, the loggers' level, and each manager's idle window."""
+    settings = get_settings()
+    app.state.settings = settings
+    level = settings.log_level.upper()
+    logging.getLogger().setLevel(level)
+    for name in ("llamaswap", "uvicorn", "uvicorn.error", "uvicorn.access"):
+        logging.getLogger(name).setLevel(level)
+    app.state.manager.set_idle_unload_seconds(_effective_idle(settings, "llm"))
+    for role, manager in app.state.audio_managers.items():
+        manager.set_idle_unload_seconds(_effective_idle(settings, role))
+    app.state.image_manager.set_idle_unload_seconds(
+        _effective_idle(settings, "image"))
+    app.state.music_manager.set_idle_unload_seconds(
+        _effective_idle(settings, "music"))
+    app.state.video_manager.set_idle_unload_seconds(
+        _effective_idle(settings, "video"))
+
+
+def _admin_settings_payload() -> dict:
+    """Everything the admin page renders: editable values, the env baseline
+    they overlay, the stored overrides, the field specs, and the boot-only
+    settings (shown read-only; changing those still needs a redeploy)."""
+    current = get_settings()
+    baseline = env_baseline()
+    boot = baseline  # boot-time fields are only ever env-defined
+    return {
+        "settings": {k: getattr(current, k) for k in RUNTIME_EDITABLE},
+        "defaults": {k: getattr(baseline, k) for k in RUNTIME_EDITABLE},
+        "overrides": runtime_overrides(),
+        "specs": SETTING_SPECS,
+        "boot": {
+            "host": boot.host,
+            "port": boot.port,
+            "backend_dir": boot.backend_dir,
+            "startup_timeout": boot.startup_timeout,
+            "stop_timeout": boot.stop_timeout,
+            "health_interval": boot.health_interval,
+            "log_json": boot.log_json,
+            "audio_tmp_dir": boot.audio_tmp_dir,
+            "llm_tmp_dir": boot.llm_tmp_dir,
+            "tokens_db": boot.tokens_db,
+            "api_key_set": bool(boot.api_key),
+            "admin_key_set": bool(boot.admin_key),
+            "overrides_file": str(overrides_path()),
+        },
+    }
+
+
+@app.get("/admin/settings")
+async def admin_settings_get():
+    return _admin_settings_payload()
+
+
+@app.put("/admin/settings")
+async def admin_settings_put(request: Request):
+    try:
+        body = await request.json()
+    except ValueError:
+        body = None
+    if not isinstance(body, dict):
+        return JSONResponse(status_code=400, content=_error(
+            400, "expected a JSON object mapping setting names to values",
+            "invalid_request_error",
+        )[1])
+    baseline = env_baseline()
+    updates: dict = {}
+    for key, raw in body.items():
+        try:
+            value = coerce_override(key, raw)
+        except ValueError as exc:
+            return JSONResponse(status_code=400, content=_error(
+                400, str(exc), "invalid_request_error",
+            )[1])
+        updates[key] = value
+    # Layer the accepted values over the stored overrides, then drop any
+    # that merely restate the env baseline (no override is no override).
+    merged = {**runtime_overrides(), **updates}
+    merged = {
+        k: v for k, v in merged.items() if v != getattr(baseline, k)
+    }
+    set_runtime_overrides(merged)
+    persist_runtime_overrides()
+    _apply_runtime_settings(request.app)
+    bus.emit("settings_updated", changed=sorted(updates), source="dashboard")
+    return _admin_settings_payload()
+
+
+@app.post("/admin/settings/reset")
+async def admin_settings_reset(request: Request):
+    """Drop every runtime override: the switches return to what the
+    environment (env vars / compose) defines."""
+    set_runtime_overrides({})
+    persist_runtime_overrides()
+    _apply_runtime_settings(request.app)
+    bus.emit("settings_updated", changed=[], reset=True, source="dashboard")
+    return _admin_settings_payload()
 
 
 @app.post("/v1/reset")
@@ -2788,6 +2932,7 @@ class _GatewayMiddleware:
     def _is_admin(path: str) -> bool:
         return (
             path in ("/v1/reset", "/v1/registry/reload")
+            or path.startswith("/admin/settings")
             or (path.startswith("/v1/models/")
                 and (path.endswith("/load") or path.endswith("/unload")))
         )

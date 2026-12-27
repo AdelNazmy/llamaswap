@@ -139,6 +139,51 @@ export const metricSum = (m: Metrics, name: string, match?: (l: MetricLabels) =>
   return sum
 }
 
+// -- /admin/settings ---------------------------------------------------------
+
+/** One switch's spec as the proxy describes it: type, limits, and which card it sits in. */
+export interface SettingSpec {
+  key: string
+  group: string
+  type: "bool" | "int" | "float" | "enum"
+  label: string
+  description: string
+  unit?: string
+  min?: number
+  max?: number
+  step?: number
+  options?: string[]
+  nullable?: boolean
+}
+
+export type SettingValue = boolean | number | string | null
+
+/** GET /admin/settings: the editable values, the env baseline under them, the stored
+ *  overrides, and the boot-only settings the page shows read-only. */
+export interface AdminSettings {
+  settings: Record<string, SettingValue>
+  defaults: Record<string, SettingValue>
+  overrides: Record<string, SettingValue>
+  specs: SettingSpec[]
+  boot: Record<string, string | number | boolean>
+}
+
+/** Flips switches while the proxy runs; the answer carries the new full state. */
+export const adminSettings = () => api<AdminSettings>("/admin/settings")
+export const putAdminSettings = (patch: Record<string, SettingValue>) =>
+  api<AdminSettings>("/admin/settings", {
+    method: "PUT",
+    headers: { ...headers(true), "content-type": "application/json" },
+    body: JSON.stringify(patch),
+  })
+export const resetAdminSettings = () =>
+  api<AdminSettings>("/admin/settings/reset", { method: "POST", headers: headers(true) })
+
+/** Re-reads backend/*.yaml into the registry (per-model configs, warnings). */
+export const registryReload = () =>
+  api<{ reloaded: boolean; models: string[]; warnings?: string[]; degraded?: boolean }>(
+    "/v1/registry/reload", { method: "POST", headers: headers(true) })
+
 // -- /v1/events (SSE) --------------------------------------------------------
 
 /** Reads the proxy's event stream with the key in a header (EventSource cannot send one). */

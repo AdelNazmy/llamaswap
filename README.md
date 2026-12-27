@@ -1509,7 +1509,7 @@ the reference, and `-o`/`--out` sets the output. Run
 
 | Endpoint                                                              | Description                                                                                                                                                        |
 | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `GET /`                                                             | Admin dashboard (the built page in `dashboard/` — overview, role servers, live events, per-model views, one-click load/unload; falls back to a tiny inline page when `dashboard/dist/index.html` is absent) |
+| `GET /`                                                             | Admin dashboard (the built page in `dashboard/` — overview, role servers, live events, per-model views, one-click load/unload, and the Admin page for the runtime switches; falls back to a tiny inline page when `dashboard/dist/index.html` is absent) |
 | `GET /v1/models`                                                    | List models from the registry (OpenAI shape) with live `state`/`loaded`                                                                                        |
 | `GET /v1/models/{model}`                                            | One model entry (with live `state`/`loaded`)                                                                                                                   |
 | `POST /v1/models/{model}/load`                                      | Preload/warm a model (admin)                                                                                                                                       |
@@ -1546,10 +1546,13 @@ as for chat.
 | `GET /v1/audio/voices` | List TTS voices; `?model=<id>` selects/boots a specific backend — supertonic-3 reports built-ins F1..F5/M1..M5, clone models grow cached/voice-dir lists |
 | `POST /v1/registry/reload` | Re-read `backend/*.yaml` (admin) |
 | `GET /v1/registry/info` | Registry summary: roles, VRAM ranking, warnings, degraded conditions |
+| `GET /admin/settings` | The runtime-editable switches: current values, env baseline, stored overrides, field specs, and the boot-only settings (admin) |
+| `PUT /admin/settings` | Change switches while the proxy runs (admin): applies immediately, persists to `data/runtime-settings.json`, and survives restarts. Unknown keys, wrong types, and out-of-range values are refused with 400 |
+| `POST /admin/settings/reset` | Drop every runtime override — the switches return to what the environment defines (admin) |
 | `POST /v1/reset` | Unload everything — chat LLM, TTS/ASR audio servers, the image, music, and video servers, and the persistent embedding server (admin). Returns the full post-reset `/health` snapshot; each backend boots again on its next request |
 | `GET /health` | Proxy, chat llama-server, embedding, TTS/ASR, image, music, and video status, plus registry warnings/degraded |
 | `GET /metrics` | Prometheus text metrics (load/unload/swap counts, durations, failures, HTTP requests, recovered tool calls, context-overflow trims, token usage) |
-| `GET /v1/events` | Server-sent events (`model_loaded` / `model_unloaded` / `swap` / `load_failed`) |
+| `GET /v1/events` | Server-sent events (`model_loaded` / `model_unloaded` / `swap` / `load_failed` / `settings_updated`) |
 | `GET /api/version` | Ollama version probe (`{"version": "0.5.0"}`) |
 | `GET /api/tags` | Ollama-compatible model list (one entry per registry model, with `size`, `digest`, `details`) |
 | `GET /api/ps` | Ollama-compatible running-models list (chat LLM, embedding, TTS/ASR, image, music, and video that are resident now, with `expires_at` from the idle unloader) |
@@ -1840,10 +1843,25 @@ open("take.mp4", "wb").write(r.content)
 **Auth (optional).** Set `LLAMASWAP_API_KEY` to require
 `Authorization: Bearer <key>` (or `X-Api-Key`) on every `/v1/*` request and
 the `/` dashboard; set `LLAMASWAP_ADMIN_KEY` to gate the admin endpoints
-(`/v1/reset`, `/v1/registry/reload`, `/v1/models/{model}/load|unload`) behind
+(`/v1/reset`, `/v1/registry/reload`, `/v1/models/{model}/load|unload`,
+`/admin/settings*`) behind
 a separate key (falls back to `api_key`). `/health` and `/metrics` stay open
 for probes and Prometheus scraping — firewall them if exposed beyond
 localhost.
+
+**Runtime settings (no redeploy for the switches).** The dashboard's Admin
+page (`GET`/`PUT /admin/settings`) changes the proxy's switches while it
+runs — the VRAM guards, per-role idle-unload windows, tool-call reconcile,
+context trim, max concurrency, and the log level — so tuning no longer
+means editing env vars and recreating the container. Changes apply to the
+running process immediately and persist to `data/runtime-settings.json`
+(on the compose files' `data/` volume, so they survive recreation; move it
+with `LLAMASWAP_OVERRIDES_FILE`). A value that merely restates the
+environment baseline is dropped from the file, `POST /admin/settings/reset`
+returns everything to the env defaults, and the settings change is echoed
+on the `/v1/events` stream as `settings_updated`. Boot-time facts (ports,
+timeouts, temp dirs, keys) stay env-only — the Admin page shows them
+read-only.
 
 **Observability.** `GET /metrics` exposes Prometheus text counters
 (model loads/unloads/swaps, load durations, load failures, HTTP requests by

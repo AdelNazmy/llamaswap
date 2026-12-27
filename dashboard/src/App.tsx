@@ -1,7 +1,7 @@
 // The shell: the models down the side, the chosen view beside them, and the controls that apply
 // to every view (the charts' window, the theme, the key of a proxy that asks for one).
 import { useEffect, useState } from "react"
-import { KeyRound, LayoutDashboard, Moon, Sun } from "lucide-react"
+import { KeyRound, LayoutDashboard, Moon, Settings2, Sun } from "lucide-react"
 import { Logo } from "@/components/logo"
 import { StateDot } from "@/components/bits"
 import { Button } from "@/components/ui/button"
@@ -12,7 +12,8 @@ import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
 import { TooltipProvider } from "@/components/ui/tooltip"
 import { auth } from "@/lib/api"
 import { useStore } from "@/lib/store"
-import { RANGES, hrefOf, setRange, setTheme, useRange, useRoute, useTheme } from "@/lib/ui"
+import { ADMIN_HREF, RANGES, hrefOf, setRange, setTheme, useRange, useRoute, useTheme } from "@/lib/ui"
+import { AdminPage } from "@/pages/admin"
 import { ModelPage } from "@/pages/model"
 import { Overview } from "@/pages/overview"
 
@@ -27,7 +28,9 @@ export default function App() {
   const stale = s.loaded && s.error !== null
   const degraded = s.live?.registry?.degraded || Object.values(s.live ?? {}).some(
     (v) => v && typeof v === "object" && "state" in v && (v as { state?: string }).state === "failed")
-  useEffect(() => { document.title = shown ? shown + " · llamaswap" : "llamaswap" }, [shown])
+  useEffect(() => {
+    document.title = route.view === "admin" ? "Admin · llamaswap" : shown ? shown + " · llamaswap" : "llamaswap"
+  }, [shown, route.view])
 
   return (
     <TooltipProvider delay={150}>
@@ -44,7 +47,10 @@ export default function App() {
               <SidebarGroupContent>
                 <SidebarMenu>
                   <SidebarMenuItem>
-                    <SidebarMenuButton isActive={shown === null} render={<a href={hrefOf(null)} />}><LayoutDashboard />Overview</SidebarMenuButton>
+                    <SidebarMenuButton isActive={route.view === "overview"} render={<a href={hrefOf(null)} />}><LayoutDashboard />Overview</SidebarMenuButton>
+                  </SidebarMenuItem>
+                  <SidebarMenuItem>
+                    <SidebarMenuButton isActive={route.view === "admin"} render={<a href={ADMIN_HREF} />}><Settings2 />Admin</SidebarMenuButton>
                   </SidebarMenuItem>
                 </SidebarMenu>
               </SidebarGroupContent>
@@ -82,18 +88,22 @@ export default function App() {
         <SidebarInset className="min-w-0">
           <header className="sticky top-0 z-20 flex h-13 shrink-0 items-center gap-2 border-b bg-background/85 px-3 backdrop-blur md:px-5">
             <SidebarTrigger className="-ml-1" />
-            <span className="truncate text-sm font-medium">{shown ?? "Overview"}</span>
+            <span className="truncate text-sm font-medium">{route.view === "admin" ? "Admin" : shown ?? "Overview"}</span>
             <div className="ml-auto flex items-center gap-1.5">
-              <ToggleGroup value={[String(range)]} onValueChange={(v) => { if (v.length) setRange(Number(v[v.length - 1])) }} variant="outline" size="sm" aria-label="Time range">
-                {RANGES.map(([s, label]) => <ToggleGroupItem key={s} value={String(s)} className="num px-2.5 text-xs">{label}</ToggleGroupItem>)}
-              </ToggleGroup>
+              {route.view !== "admin" && (
+                <ToggleGroup value={[String(range)]} onValueChange={(v) => { if (v.length) setRange(Number(v[v.length - 1])) }} variant="outline" size="sm" aria-label="Time range">
+                  {RANGES.map(([s, label]) => <ToggleGroupItem key={s} value={String(s)} className="num px-2.5 text-xs">{label}</ToggleGroupItem>)}
+                </ToggleGroup>
+              )}
               <Button variant="ghost" size="icon-sm" aria-label="Switch theme" onClick={() => setTheme(theme === "dark" ? "light" : "dark")}>{theme === "dark" ? <Sun /> : <Moon />}</Button>
             </div>
           </header>
           <main className="min-w-0">
-            {shown !== null
-              ? <ModelPage key={shown} id={shown} model={model} />
-              : <Overview />}
+            {route.view === "admin"
+              ? <AdminPage />
+              : shown !== null
+                ? <ModelPage key={shown} id={shown} model={model} />
+                : <Overview />}
           </main>
         </SidebarInset>
       </SidebarProvider>

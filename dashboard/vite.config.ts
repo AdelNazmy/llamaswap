@@ -14,6 +14,6 @@ export default defineConfig({
   build: { target: "es2022", cssCodeSplit: false, assetsInlineLimit: 100000000, chunkSizeWarningLimit: 4000 },
   server: {
     port: 5199,
-    proxy: Object.fromEntries(["/health", "/metrics", "/v1"].map((p) => [p, process.env.LLAMASWAP_ORIGIN ?? "http://127.0.0.1:11434"])),
+    proxy: Object.fromEntries(["/health", "/metrics", "/v1", "/admin"].map((p) => [p, process.env.LLAMASWAP_ORIGIN ?? "http://127.0.0.1:11434"])),
   },
 })

@@ -248,10 +248,13 @@ export function EventFeed({ s, limit, modelFilter, className }: { s: ReturnType<
       case "model_unloaded": return `unloaded ${d.model}`
       case "swap": return `swapped ${d.from_model ?? "?"} → ${d.to_model ?? "?"}`
       case "load_failed": return `load failed: ${d.model} — ${d.error ?? "no reason given"}`
+      case "settings_updated": return d.reset === true
+        ? "settings reset to the environment defaults"
+        : `settings changed: ${Array.isArray(d.changed) && d.changed.length ? d.changed.join(", ") : "nothing"}`
       default: return e.event + (d.model ? ` ${d.model}` : "")
     }
   }
-  const tone = (e: LsEvent) => e.event === "model_loaded" ? "var(--ok)" : e.event === "load_failed" ? "var(--bad)" : e.event === "swap" ? "var(--series-1)" : "var(--idle)"
+  const tone = (e: LsEvent) => e.event === "model_loaded" ? "var(--ok)" : e.event === "load_failed" ? "var(--bad)" : e.event === "swap" ? "var(--series-1)" : e.event === "settings_updated" ? "var(--series-2)" : "var(--idle)"
   if (rows.length === 0) return <Empty className={className}>No events yet — load a model and the stream will tell.</Empty>
   return (
     <div className={"flex flex-col " + (className ?? "")}>
