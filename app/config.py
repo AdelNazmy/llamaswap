@@ -1,7 +1,18 @@
-"""Application settings, overridable via env vars prefixed LLAMASWAP_."""
+"""Application settings, overridable via env vars prefixed LLAMASWAP_.
 
+A subset of the switches can also be changed while the proxy runs (the
+admin dashboard's ``PUT /admin/settings``): values there are kept in
+``_runtime_overrides``, layered over the env-derived Settings on every
+``get_settings()`` call, and persisted to a JSON file so they survive
+restarts without editing the container's environment.
+"""
+
+import json
+import logging
+import os
 from functools import lru_cache
-from typing import Optional
+from pathlib import Path
+from typing import Any, Optional
 
 from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -184,7 +195,250 @@ class Settings(BaseSettings):
     # container by the compose files, so totals survive recreation).
     tokens_db: str = ""
 
+    # Where the admin dashboard's runtime overrides persist as JSON.
+    # Empty = data/runtime-settings.json next to the checkout. Env-only:
+    # read once at boot (and by the save path); itself never overridden
+    # at runtime.
+    overrides_file: str = ""
+
 
 @lru_cache
 def get_settings() -> Settings:
+    base = Settings()
+    if _runtime_overrides:
+        return base.model_copy(update=dict(_runtime_overrides))
+    return base
+
+
+# ---------------------------------------------------------------------------
+# Runtime-editable switches (the admin dashboard's PUT /admin/settings)
+# ---------------------------------------------------------------------------
+
+ROOT = Path(__file__).resolve().parent.parent
+
+# One entry per runtime-editable field, in the order the dashboard lists
+# them. ``group`` sections the admin page; the rest feed the row's control.
+SETTING_SPECS: list[dict[str, Any]] = [
+    # -- VRAM guards: audio --------------------------------------------------
+    {"key": "audio_vram_guard", "group": "guards-audio", "type": "bool",
+     "label": "Audio VRAM guard",
+     "description": "When TTS and ASR are both loaded, chat requests for a larger LLM are served by the smallest one instead."},
+    {"key": "block_audio_on_big_llm", "group": "guards-audio", "type": "bool",
+     "label": "Block audio on big LLM",
+     "description": "While a big chat LLM is loaded, TTS/ASR requests are refused (409) instead of stacking onto its VRAM."},
+    {"key": "unload_audio_on_big_llm", "group": "guards-audio", "type": "bool",
+     "label": "Unload audio for big LLM",
+     "description": "A big chat LLM request first stops the running TTS/ASR servers sharing its GPU."},
+    # -- VRAM guards: image --------------------------------------------------
+    {"key": "unload_on_image", "group": "guards-image", "type": "bool",
+     "label": "Clear GPU for image",
+     "description": "Before the image server loads, stop the chat LLM, TTS/ASR and embedding servers sharing its GPU."},
+    {"key": "unload_image_on_llm", "group": "guards-image", "type": "bool",
+     "label": "Evict image on chat",
+     "description": "Chat requests first stop the image server."},
+    {"key": "unload_image_on_audio", "group": "guards-image", "type": "bool",
+     "label": "Evict image on audio",
+     "description": "TTS/ASR requests first stop the image server."},
+    {"key": "unload_image_on_music", "group": "guards-image", "type": "bool",
+     "label": "Evict image on music",
+     "description": "Music requests stop the image server, and image requests stop the music server."},
+    # -- VRAM guards: music --------------------------------------------------
+    {"key": "unload_on_music", "group": "guards-music", "type": "bool",
+     "label": "Clear GPU for music",
+     "description": "Before the music server loads, stop the chat LLM, TTS/ASR and embedding servers sharing its GPU."},
+    {"key": "unload_music_on_llm", "group": "guards-music", "type": "bool",
+     "label": "Evict music on chat",
+     "description": "Chat requests first stop the music server."},
+    {"key": "unload_music_on_audio", "group": "guards-music", "type": "bool",
+     "label": "Evict music on audio",
+     "description": "TTS/ASR requests first stop the music server."},
+    # -- VRAM guards: video --------------------------------------------------
+    {"key": "unload_on_video", "group": "guards-video", "type": "bool",
+     "label": "Clear GPU for video",
+     "description": "Before the video server loads, stop the chat LLM, TTS/ASR and embedding servers sharing its GPU."},
+    {"key": "unload_video_on_llm", "group": "guards-video", "type": "bool",
+     "label": "Evict video on chat",
+     "description": "Off by default: a minutes-long video render is never evicted by chat — chat fails fast with 503 instead. True restores chat priority."},
+    {"key": "unload_video_on_audio", "group": "guards-video", "type": "bool",
+     "label": "Evict video on audio",
+     "description": "TTS/ASR requests first stop the video server."},
+    {"key": "unload_image_on_video", "group": "guards-video", "type": "bool",
+     "label": "Evict image on video",
+     "description": "Video and image requests stop each other's server."},
+    # -- Idle lifecycle ------------------------------------------------------
+    {"key": "idle_unload_seconds", "group": "lifecycle", "type": "float",
+     "min": 0, "step": 30, "unit": "s",
+     "label": "Idle unload — chat",
+     "description": "Unload the chat LLM after this many seconds without requests. 0 keeps it loaded."},
+    {"key": "idle_unload_audio_seconds", "group": "lifecycle", "type": "float",
+     "min": 0, "step": 30, "unit": "s", "nullable": True,
+     "label": "Idle unload — audio",
+     "description": "Empty inherits the chat value; 0 keeps TTS/ASR loaded."},
+    {"key": "idle_unload_image_seconds", "group": "lifecycle", "type": "float",
+     "min": 0, "step": 30, "unit": "s", "nullable": True,
+     "label": "Idle unload — image",
+     "description": "Empty inherits the chat value; 0 keeps the image server loaded."},
+    {"key": "idle_unload_music_seconds", "group": "lifecycle", "type": "float",
+     "min": 0, "step": 30, "unit": "s", "nullable": True,
+     "label": "Idle unload — music",
+     "description": "Empty inherits the chat value; 0 keeps the music server loaded."},
+    {"key": "idle_unload_video_seconds", "group": "lifecycle", "type": "float",
+     "min": 0, "step": 300, "unit": "s", "nullable": True,
+     "label": "Idle unload — video",
+     "description": "Empty inherits the chat value. Video reloads cost minutes, so deployments often raise this."},
+    # -- Request behavior ----------------------------------------------------
+    {"key": "embedding_auto_start", "group": "behavior", "type": "bool",
+     "label": "Embedding auto-start",
+     "description": "After a chat load, bring the embedding server back up on its own. Off: it only boots on an explicit request."},
+    {"key": "tool_reconcile", "group": "behavior", "type": "bool",
+     "label": "Tool-call reconcile",
+     "description": "Re-emit <tool_call> blocks whose name the model misspelled when exactly one declared name fits."},
+    {"key": "tool_reconcile_min_ratio", "group": "behavior", "type": "float",
+     "min": 0, "max": 1, "step": 0.05,
+     "label": "Reconcile match ratio",
+     "description": "Below this similarity a fuzzy tool-name match is not trusted at all."},
+    {"key": "context_trim", "group": "behavior", "type": "bool",
+     "label": "Context-window trim",
+     "description": "On an upstream overflow error, drop the oldest droppable turns and retry instead of failing the request."},
+    {"key": "context_trim_margin", "group": "behavior", "type": "int",
+     "min": 256, "step": 128,
+     "label": "Trim completion margin",
+     "description": "Tokens reserved for the answer when trimming. The request's own max_tokens wins when present."},
+    {"key": "max_concurrency", "group": "behavior", "type": "int",
+     "min": 0, "step": 1,
+     "label": "Max concurrent requests",
+     "description": "Global cap; extra requests get 429 + Retry-After. 0 disables the limit."},
+    # -- Logging -------------------------------------------------------------
+    {"key": "log_level", "group": "logging", "type": "enum",
+     "options": ["DEBUG", "INFO", "WARNING", "ERROR"],
+     "label": "Log level",
+     "description": "Applies to the proxy's loggers immediately."},
+]
+
+RUNTIME_EDITABLE: frozenset[str] = frozenset(s["key"] for s in SETTING_SPECS)
+# The overrides file itself comes from the env-only settings field, so
+# reading it via a fresh Settings() cannot recurse through the overrides.
+OVERRIDES_FILE_ENV = "LLAMASWAP_OVERRIDES_FILE"
+
+# Values applied on top of the env-derived Settings, kept process-wide.
+_runtime_overrides: dict[str, Any] = {}
+
+
+def overrides_path() -> Path:
+    """Where runtime overrides persist (default: data/ next to the checkout,
+    which the compose files mount, so settings survive recreation)."""
+    configured = os.environ.get(OVERRIDES_FILE_ENV, "").strip()
+    if not configured:
+        configured = Settings().overrides_file
+    if not configured:
+        return ROOT / "data" / "runtime-settings.json"
+    path = Path(configured)
+    return path if path.is_absolute() else ROOT / path
+
+
+def runtime_overrides() -> dict[str, Any]:
+    """A copy of the currently applied runtime overrides."""
+    return dict(_runtime_overrides)
+
+
+def coerce_override(key: str, value: Any) -> Any:
+    """Validate and coerce one incoming value against its Settings field.
+
+    Raises ValueError for an unknown key, a wrong type, or an out-of-range
+    number — the caller maps that to a 400.
+    """
+    if key not in RUNTIME_EDITABLE:
+        raise ValueError(f"'{key}' is not a runtime-editable setting")
+    spec = next(s for s in SETTING_SPECS if s["key"] == key)
+    field = Settings.model_fields[key]
+    ann = field.annotation
+    if spec["type"] == "bool":
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, str):
+            low = value.strip().lower()
+            if low in ("true", "1", "yes", "on"):
+                return True
+            if low in ("false", "0", "no", "off", ""):
+                return False
+        raise ValueError(f"{key}: expected true or false, got {value!r}")
+    if spec["type"] in ("int", "float"):
+        nullable = spec.get("nullable", False)
+        if nullable and (value is None or (isinstance(value, str) and not value.strip())):
+            return None
+        if isinstance(value, bool):
+            raise ValueError(f"{key}: expected a number, got {value!r}")
+        try:
+            num = float(value)
+        except (TypeError, ValueError):
+            raise ValueError(f"{key}: expected a number, got {value!r}") from None
+        if spec["type"] == "int":
+            if num != int(num):
+                raise ValueError(f"{key}: expected an integer, got {value!r}")
+            num = int(num)
+        low, high = spec.get("min"), spec.get("max")
+        if low is not None and num < low:
+            raise ValueError(f"{key}: must be >= {low}")
+        if high is not None and num > high:
+            raise ValueError(f"{key}: must be <= {high}")
+        return num
+    if spec["type"] == "enum":
+        text = str(value).strip().upper()
+        if text not in spec["options"]:
+            raise ValueError(f"{key}: expected one of {', '.join(spec['options'])}")
+        return text
+    # Plain string fields.
+    if not isinstance(value, str):
+        raise ValueError(f"{key}: expected a string, got {value!r}")
+    return value
+
+
+def set_runtime_overrides(values: dict[str, Any]) -> None:
+    """Replace the override layer and invalidate the cached Settings."""
+    bad = set(values) - RUNTIME_EDITABLE
+    if bad:
+        raise ValueError(f"not runtime-editable: {', '.join(sorted(bad))}")
+    _runtime_overrides.clear()
+    _runtime_overrides.update(values)
+    get_settings.cache_clear()
+
+
+def load_runtime_overrides() -> int:
+    """Load persisted overrides at boot; values that no longer validate are
+    skipped (the file may predate a rename). Returns how many applied."""
+    path = overrides_path()
+    if not path.is_file():
+        return 0
+    try:
+        stored = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        logging.getLogger("llamaswap.config").warning(
+            "ignoring unreadable runtime overrides %s: %s", path, exc)
+        return 0
+    applied: dict[str, Any] = {}
+    for key, value in (stored.get("overrides") if isinstance(stored, dict) else stored).items() \
+            if isinstance(stored, dict) else []:
+        try:
+            applied[key] = coerce_override(key, value)
+        except ValueError as exc:
+            logging.getLogger("llamaswap.config").warning(
+                "skipping runtime override %s: %s", key, exc)
+    set_runtime_overrides(applied)
+    return len(applied)
+
+
+def persist_runtime_overrides() -> Path:
+    """Write the override layer as JSON (atomically) and return the path."""
+    path = overrides_path()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {"overrides": _runtime_overrides}
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n",
+                   encoding="utf-8")
+    tmp.replace(path)
+    return path
+
+
+def env_baseline() -> Settings:
+    """Settings as the environment alone defines them (no runtime layer)."""
     return Settings()

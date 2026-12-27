@@ -3,7 +3,8 @@
 
 Stdlib only. Serves the routes the page reads — /health, /v1/models, /v1/registry/info,
 /metrics (counters that grow on a plausible rhythm, so the charts have something to draw),
-/v1/events (SSE) and the load/unload actions. Run it, then point the page at it:
+/v1/events (SSE), the load/unload actions and the /admin/settings switches. Run it, then
+point the page at it:
 
     python3 dev/stub.py &            # listens on 9955
     LLAMASWAP_ORIGIN=http://127.0.0.1:9955 npm run dev
@@ -54,6 +55,118 @@ EVENTS = [{"event": "model_loaded", "data": {"role": "llm", "model": "qwen3.8-27
           {"event": "model_loaded", "data": {"role": "embedding", "model": "bge-m3", "seconds": 3.1}, "at": time.time() - 880}]
 
 LAST_SERVED = {role: time.time() for role in ("llm", "embedding", "tts", "asr", "image", "music", "video")}
+
+# The runtime switches GET/PUT /admin/settings trades in (trimmed specs — same keys and
+# groups as the proxy's, so the page's cards fill the same way).
+ADMIN_DEFAULTS = {
+    "idle_unload_seconds": 300, "idle_unload_audio_seconds": None, "idle_unload_image_seconds": 240,
+    "idle_unload_music_seconds": None, "idle_unload_video_seconds": None,
+    "audio_vram_guard": True, "block_audio_on_big_llm": True, "unload_audio_on_big_llm": True,
+    "unload_on_image": True, "unload_image_on_llm": True, "unload_image_on_audio": True,
+    "unload_image_on_music": True, "unload_on_music": True, "unload_music_on_llm": True,
+    "unload_music_on_audio": True, "unload_on_video": True, "unload_video_on_llm": False,
+    "unload_video_on_audio": True, "unload_image_on_video": True,
+    "embedding_auto_start": False, "tool_reconcile": True, "tool_reconcile_min_ratio": 0.75,
+    "context_trim": True, "context_trim_margin": 1024, "max_concurrency": 0,
+    "log_level": "INFO",
+}
+ADMIN_SPECS = [
+    {"key": "idle_unload_seconds", "group": "lifecycle", "type": "float", "min": 0, "step": 30, "unit": "s",
+     "label": "Idle unload — chat", "description": "Unload the chat LLM after this many idle seconds. 0 keeps it loaded."},
+    {"key": "idle_unload_audio_seconds", "group": "lifecycle", "type": "float", "min": 0, "step": 30, "unit": "s", "nullable": True,
+     "label": "Idle unload — audio", "description": "Empty inherits the chat value; 0 keeps TTS/ASR loaded."},
+    {"key": "idle_unload_image_seconds", "group": "lifecycle", "type": "float", "min": 0, "step": 30, "unit": "s", "nullable": True,
+     "label": "Idle unload — image", "description": "Empty inherits the chat value; 0 keeps the image server loaded."},
+    {"key": "idle_unload_music_seconds", "group": "lifecycle", "type": "float", "min": 0, "step": 30, "unit": "s", "nullable": True,
+     "label": "Idle unload — music", "description": "Empty inherits the chat value; 0 keeps the music server loaded."},
+    {"key": "idle_unload_video_seconds", "group": "lifecycle", "type": "float", "min": 0, "step": 300, "unit": "s", "nullable": True,
+     "label": "Idle unload — video", "description": "Empty inherits the chat value. Video reloads cost minutes, so deployments often raise this."},
+    {"key": "audio_vram_guard", "group": "guards-audio", "type": "bool", "label": "Audio VRAM guard",
+     "description": "When TTS and ASR are both loaded, chat requests for a larger LLM are served by the smallest one instead."},
+    {"key": "block_audio_on_big_llm", "group": "guards-audio", "type": "bool", "label": "Block audio on big LLM",
+     "description": "While a big chat LLM is loaded, TTS/ASR requests are refused (409) instead of stacking onto its VRAM."},
+    {"key": "unload_audio_on_big_llm", "group": "guards-audio", "type": "bool", "label": "Unload audio for big LLM",
+     "description": "A big chat LLM request first stops the running TTS/ASR servers sharing its GPU."},
+    {"key": "unload_on_image", "group": "guards-image", "type": "bool", "label": "Clear GPU for image",
+     "description": "Before the image server loads, stop the chat LLM, TTS/ASR and embedding servers sharing its GPU."},
+    {"key": "unload_image_on_llm", "group": "guards-image", "type": "bool", "label": "Evict image on chat",
+     "description": "Chat requests first stop the image server."},
+    {"key": "unload_image_on_audio", "group": "guards-image", "type": "bool", "label": "Evict image on audio",
+     "description": "TTS/ASR requests first stop the image server."},
+    {"key": "unload_image_on_music", "group": "guards-image", "type": "bool", "label": "Evict image on music",
+     "description": "Music requests stop the image server, and image requests stop the music server."},
+    {"key": "unload_on_music", "group": "guards-music", "type": "bool", "label": "Clear GPU for music",
+     "description": "Before the music server loads, stop the chat LLM, TTS/ASR and embedding servers sharing its GPU."},
+    {"key": "unload_music_on_llm", "group": "guards-music", "type": "bool", "label": "Evict music on chat",
+     "description": "Chat requests first stop the music server."},
+    {"key": "unload_music_on_audio", "group": "guards-music", "type": "bool", "label": "Evict music on audio",
+     "description": "TTS/ASR requests first stop the music server."},
+    {"key": "unload_on_video", "group": "guards-video", "type": "bool", "label": "Clear GPU for video",
+     "description": "Before the video server loads, stop the chat LLM, TTS/ASR and embedding servers sharing its GPU."},
+    {"key": "unload_video_on_llm", "group": "guards-video", "type": "bool", "label": "Evict video on chat",
+     "description": "Off by default: a minutes-long video render is never evicted by chat — chat fails fast with 503 instead."},
+    {"key": "unload_video_on_audio", "group": "guards-video", "type": "bool", "label": "Evict video on audio",
+     "description": "TTS/ASR requests first stop the video server."},
+    {"key": "unload_image_on_video", "group": "guards-video", "type": "bool", "label": "Evict image on video",
+     "description": "Video and image requests stop each other's server."},
+    {"key": "embedding_auto_start", "group": "behavior", "type": "bool", "label": "Embedding auto-start",
+     "description": "After a chat load, bring the embedding server back up on its own."},
+    {"key": "tool_reconcile", "group": "behavior", "type": "bool", "label": "Tool-call reconcile",
+     "description": "Re-emit <tool_call> blocks whose name the model misspelled when exactly one declared name fits."},
+    {"key": "tool_reconcile_min_ratio", "group": "behavior", "type": "float", "min": 0, "max": 1, "step": 0.05,
+     "label": "Reconcile match ratio", "description": "Below this similarity a fuzzy tool-name match is not trusted at all."},
+    {"key": "context_trim", "group": "behavior", "type": "bool", "label": "Context-window trim",
+     "description": "On an upstream overflow error, drop the oldest droppable turns and retry."},
+    {"key": "context_trim_margin", "group": "behavior", "type": "int", "min": 256, "step": 128,
+     "label": "Trim completion margin", "description": "Tokens reserved for the answer when trimming."},
+    {"key": "max_concurrency", "group": "behavior", "type": "int", "min": 0, "step": 1,
+     "label": "Max concurrent requests", "description": "Global cap; extra requests get 429. 0 disables the limit."},
+    {"key": "log_level", "group": "logging", "type": "enum", "options": ["DEBUG", "INFO", "WARNING", "ERROR"],
+     "label": "Log level", "description": "How much the proxy says while it works."},
+]
+ADMIN_OVERRIDES: dict = {}
+
+
+def admin_payload() -> dict:
+    settings = {**ADMIN_DEFAULTS, **ADMIN_OVERRIDES}
+    return {
+        "settings": settings, "defaults": dict(ADMIN_DEFAULTS), "overrides": dict(ADMIN_OVERRIDES),
+        "specs": ADMIN_SPECS,
+        "boot": {"host": "0.0.0.0", "port": 9955, "backend_dir": "backend", "startup_timeout": 600,
+                 "stop_timeout": 30, "health_interval": 1, "log_json": False, "audio_tmp_dir": "/tmp/llamaswap-audio",
+                 "llm_tmp_dir": "/tmp/llamaswap-llm", "tokens_db": "", "api_key_set": False,
+                 "admin_key_set": False, "overrides_file": "/tmp/stub-runtime-settings.json"},
+    }
+
+
+def admin_apply(patch: dict) -> dict | None:
+    """Light validation (types only); returns an error message or None."""
+    for key, value in patch.items():
+        spec = next((s for s in ADMIN_SPECS if s["key"] == key), None)
+        if spec is None:
+            return f"'{key}' is not a runtime-editable setting"
+        if spec["type"] == "bool" and not isinstance(value, bool):
+            return f"{key}: expected true or false"
+        if spec["type"] in ("int", "float"):
+            nullable = spec.get("nullable", False)
+            if nullable and (value is None or value == ""):
+                ADMIN_OVERRIDES[key] = None
+                continue
+            if not isinstance(value, (int, float)) or isinstance(value, bool):
+                return f"{key}: expected a number"
+            if value < spec.get("min", float("-inf")) or value > spec.get("max", float("inf")):
+                return f"{key}: out of range"
+        if spec["type"] == "enum" and value not in spec["options"]:
+            return f"{key}: expected one of {', '.join(spec['options'])}"
+    for key, value in patch.items():
+        spec = next(s for s in ADMIN_SPECS if s["key"] == key)
+        if value == ADMIN_DEFAULTS[key]:
+            ADMIN_OVERRIDES.pop(key, None)
+        elif not (spec.get("nullable") and value in (None, "")):
+            ADMIN_OVERRIDES[key] = float(value) if spec["type"] == "float" and value is not None else value
+    EVENTS.append({"event": "settings_updated",
+                   "data": {"changed": sorted(patch.keys()), "source": "dashboard"}, "at": time.time()})
+    return None
 
 
 def tick() -> None:
@@ -160,6 +273,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("content-length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+        elif path == "/admin/settings":
+            self._json(admin_payload())
         elif path == "/v1/events":
             self.send_response(200)
             self.send_header("content-type", "text/event-stream")
@@ -181,8 +296,35 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._json({"error": {"message": "not found", "type": "not_found"}}, 404)
 
+    def do_PUT(self) -> None:
+        path = self.path.split("?")[0]
+        if path == "/admin/settings":
+            try:
+                length = int(self.headers.get("content-length") or 0)
+                patch = json.loads(self.rfile.read(length) or b"{}")
+            except ValueError:
+                patch = None
+            if not isinstance(patch, dict):
+                self._json({"error": {"message": "expected a JSON object", "type": "invalid_request_error"}}, 400)
+                return
+            problem = admin_apply(patch)
+            if problem:
+                self._json({"error": {"message": problem, "type": "invalid_request_error"}}, 400)
+                return
+            self._json(admin_payload())
+            return
+        self._json({"error": {"message": "not found", "type": "not_found"}}, 404)
+
     def do_POST(self) -> None:
         path = self.path.split("?")[0]
+        if path == "/admin/settings/reset":
+            ADMIN_OVERRIDES.clear()
+            EVENTS.append({"event": "settings_updated", "data": {"changed": [], "reset": True, "source": "dashboard"}, "at": time.time()})
+            self._json(admin_payload())
+            return
+        if path == "/v1/registry/reload":
+            self._json({"reloaded": True, "models": [m["id"] for m in MODELS], "warnings": [], "degraded": False})
+            return
         parts = path.strip("/").split("/")
         if len(parts) == 4 and parts[:2] == ["v1", "models"] and parts[3] in ("load", "unload"):
             model = parts[2]

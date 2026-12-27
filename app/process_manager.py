@@ -77,6 +77,12 @@ class ProcessManager:
             self._idle_watcher()
         )
 
+    def set_idle_unload_seconds(self, seconds: float) -> None:
+        """Live retune from PUT /admin/settings; the watcher re-reads the
+        attribute every tick, and 0 disables idle unload for chat models
+        that declare no meta.idle_unload_seconds of their own."""
+        self._idle_unload_seconds = float(seconds)
+
     @property
     def current_name(self) -> Optional[str]:
         cur = self._current
