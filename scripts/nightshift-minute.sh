@@ -86,14 +86,31 @@ for i, shot in enumerate(SHOTS):
         "http://localhost:11434/v1/video/generations",
         data=json.dumps(req).encode(),
         headers={"Content-Type": "application/json"})
-    t0 = time.monotonic()
-    try:
-        with urllib.request.urlopen(r, timeout=3600) as resp:
-            data = json.loads(resp.read())
-    except urllib.error.HTTPError as e:
-        print(f"segment {i}: HTTP", e.code,
-              e.read()[:400].decode(errors="replace"))
-        raise SystemExit(1)
+    # A GPU fault kills the ComfyUI child mid-take; the wrapper's
+    # ensure_alive() restarts it, so the retry lands on a fresh process —
+    # the state every successful take so far has run in. Up to 3 attempts.
+    for attempt in range(1, 4):
+        t0 = time.monotonic()
+        try:
+            with urllib.request.urlopen(r, timeout=3600) as resp:
+                data = json.loads(resp.read())
+            break
+        except urllib.error.HTTPError as e:
+            detail = e.read()[:200].decode(errors="replace")
+            if attempt == 3:
+                print(f"segment {i}: giving up after 3 attempts — HTTP",
+                      e.code, detail)
+                raise SystemExit(1)
+            print(f"segment {i}: attempt {attempt} failed (HTTP {e.code} "
+                  f"{detail}) — child restarts; retrying in 20s")
+            time.sleep(20)
+        except urllib.error.URLError as e:
+            if attempt == 3:
+                print(f"segment {i}: giving up after 3 attempts — {e.reason}")
+                raise SystemExit(1)
+            print(f"segment {i}: attempt {attempt} unreachable "
+                  f"({e.reason}) — retrying in 20s")
+            time.sleep(20)
     wall = time.monotonic() - t0
     f = OUT / f"nightshift-seg{i}.mp4"
     f.write_bytes(base64.b64decode(data["video"]))

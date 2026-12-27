@@ -70,6 +70,12 @@ services:
     security_opt:
       - seccomp=unconfined
     ulimits:
+      # A GPU fault SIGSEGVs ComfyUI (~55 GB RSS) — with the host default
+      # unlimited core ulimit, apport wrote a 20 GB core per crash and
+      # filled the root fs (the Dec-27 incident: 49 GB of dump debris).
+      # RLIMIT_CORE=0 disables core production entirely; the fault is still
+      # visible in the role log, and the wrapper auto-restarts the child.
+      core: 0
       memlock:
         soft: -1
         hard: -1
