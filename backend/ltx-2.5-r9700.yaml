@@ -8,16 +8,17 @@
 # pins meta.default: true) — pick THIS model with "model": "ltx-2.5".
 #
 # Weights (LTX-2.x Community License ACCEPTED on the owner's HF account,
-# token adelnazmy2002): unsloth/LTX-2.5-GGUF distilled Q6_K DiT (16.6 GiB on
-# disk, ComfyUI-GGUF keeps the quantized storage mmap'd and dequantizes
-# per-op — no bf16-sized RAM spike), Lightricks' gemma4-12b-with-proj INT8
-# text encoder (14.3 GiB, the official ComfyUI variant; offloads after
-# encoding), the official bf16 video+audio VAEs and the x2 latent spatial
-# upscaler (~2.7 GiB combined) — ~34 GiB total, living in the shared model
-# root at /opt/models/ltx-2.5. The wrapper symlinks them into ComfyUI's
-# model dirs at boot — it does NOT touch extra_model_paths.yaml
-# (wan_s2v_server.py rewrites that file wholesale; symlink staging cannot
-# clobber it).
+# token adelnazmy2002): Lightricks' gemma4-12b-with-proj INT8 text encoder
+# (14.3 GiB, the official ComfyUI variant; offloads after encoding), the
+# INT8-convrot distilled DiT (20 GiB, the DEFAULT — VRAM-resident via
+# UNETLoader, no per-op dequant), the official bf16 video+audio VAEs and
+# the x2 latent spatial upscaler (~2.7 GiB combined) — ~40 GiB total,
+# living in the shared model root at /opt/models/ltx-2.5. The owner
+# REMOVED the unsloth distilled Q6_K GGUF (Dec-27): 'unet': 'gguf' stays
+# wired as an opt-in lane (--unet-gguf) but no GGUF ships by default.
+# The wrapper symlinks the files into ComfyUI's model dirs at boot — it
+# does NOT touch extra_model_paths.yaml (wan_s2v_server.py rewrites that
+# file wholesale; symlink staging cannot clobber it).
 #
 # Serving stack: backend/ltx25_server.py manages its own ComfyUI subprocess
 # (the SAME pinned v0.50.0 + ComfyUI-GGUF image as wan — ComfyUI v0.50.0 has
@@ -70,15 +71,15 @@ command:
     - "/opt/ComfyUI"
     - "--models-root"
     - "/opt/models"
-    - "--unet-gguf"
-    - "ltx-2.5/distilled/ltx-2.5-22b-distilled-Q6_K.gguf"
-    # OPTIONAL fast path (request "unet": "int8"): the Lightricks INT8-
-    # convrot distilled DiT loads VRAM-resident via UNETLoader — no per-op
-    # GGUF dequant, several-fold faster steps at high resolution. ~20 GiB
-    # resident + activations is the tight case at the 2x refine; missing
-    # file = the field is disabled with a warning, gguf stays the default.
     - "--unet-int8"
     - "ltx-2.5/diffusion_models/ltx-2.5-22b-distilled-transformer-comfy-int8-convrot.safetensors"
+    # OPTIONAL opt-in lane (request "unet": "gguf"): the unsloth distilled
+    # Q6_K GGUF loads mmap'd via UnetLoaderGGUF and dequantizes per-op —
+    # ~1.3-1.4x slower per step than the resident INT8 at high resolution.
+    # The file was REMOVED from /opt/models (Dec-27, owner call); a missing
+    # file disables the field with a warning, int8 stays the default.
+    # - "--unet-gguf"
+    # - "ltx-2.5/distilled/ltx-2.5-22b-distilled-Q6_K.gguf"
     - "--clip"
     - "ltx-2.5/text_encoders/gemma4-12b-with-proj-ltx-2.5-comfy-int8-convrot.safetensors"
     - "--video-vae"

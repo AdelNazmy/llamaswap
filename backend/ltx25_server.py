@@ -549,15 +549,15 @@ class VideoBackend:
     def prepare(self) -> None:
         """Validate weights + stage symlinks into ComfyUI's model dirs."""
         a = self.args
-        if a.unet_int8 and not a.unet_int8.is_file():
-            # The INT8 fast-path weights are OPTIONAL — a missing file must
-            # not take the whole role down (requests fall back to 'gguf').
-            log(f"warning: --unet-int8 file not found ({a.unet_int8}); "
-                "request 'unet': 'int8' is disabled until it exists")
-            a.unet_int8 = None
+        if a.unet_gguf and not a.unet_gguf.is_file():
+            # The GGUF lane is OPT-IN — a missing file must not take the
+            # whole role down (requests fall back to the default 'int8').
+            log(f"warning: --unet-gguf file not found ({a.unet_gguf}); "
+                "request 'unet': 'gguf' is disabled until it exists")
+            a.unet_gguf = None
         pairs = (
-            (a.unet_gguf, "unet"),
-            (a.unet_int8, "diffusion_models") if a.unet_int8 else None,
+            (a.unet_int8, "diffusion_models"),
+            (a.unet_gguf, "unet") if a.unet_gguf else None,
             (a.clip, "text_encoders"),
             (a.video_vae, "vae"), (a.audio_vae, "vae"),
             (a.upscaler, "latent_upscale_models") if a.upscaler else None,
@@ -685,24 +685,23 @@ class VideoBackend:
                 "('cpu' is the RDNA3 speech-following workaround)"
             )
 
-        # DiT loader: "gguf" (default, mmap'd Q6_K, dequant per-op) or
-        # "int8" (Lightricks INT8-convrot safetensors, VRAM-resident — the
-        # fast path at high resolution).
+        # DiT loader: "int8" (default — Lightricks INT8-convrot safetensors,
+        # VRAM-resident via UNETLoader) or "gguf" (opt-in mmap'd Q6_K,
+        # dequantized per-op; requires --unet-gguf on the server).
         unet = str(req.get("unet") if req.get("unet") is not None
-                   else "gguf").strip().lower()
+                   else "int8").strip().lower()
         if unet == "int8":
-            if not a.unet_int8:
-                raise ValueError(
-                    "unet 'int8' requested but the server has no INT8 "
-                    "safetensors configured (--unet-int8 / "
-                    "diffusion_models/ltx-2.5-22b-distilled-transformer-"
-                    "comfy-int8-convrot.safetensors)"
-                )
             unet_name, unet_class = a.unet_int8.name, "UNETLoader"
         elif unet == "gguf":
+            if not a.unet_gguf:
+                raise ValueError(
+                    "unet 'gguf' requested but the server has no GGUF "
+                    "configured (--unet-gguf / distilled/"
+                    "ltx-2.5-22b-distilled-Q6_K.gguf)"
+                )
             unet_name, unet_class = a.unet_gguf.name, "UnetLoaderGGUF"
         else:
-            raise ValueError("unet must be 'gguf' or 'int8'")
+            raise ValueError("unet must be 'int8' or 'gguf'")
 
         prompt = str(req.get("prompt") or DEFAULT_PROMPT)
         negative_prompt = str(
@@ -961,12 +960,14 @@ def build_parser() -> argparse.ArgumentParser:
                         default=Path("/opt/ComfyUI"))
     parser.add_argument("--models-root", type=Path,
                         default=Path("/opt/models"))
-    parser.add_argument("--unet-gguf", type=str, required=True,
-                        help="distilled LTX-2.5 GGUF (abs, or relative to --models-root)")
-    parser.add_argument("--unet-int8", type=str, default="",
-                        help="OPTIONAL: the Lightricks INT8-convrot distilled "
-                             "safetensors (abs, or relative) — enables "
-                             "request 'unet': 'int8' (VRAM-resident fast path)")
+    parser.add_argument("--unet-int8", type=str, required=True,
+                        help="the Lightricks INT8-convrot distilled safetensors "
+                             "(abs, or relative) — the DEFAULT DiT (UNETLoader, "
+                             "VRAM-resident)")
+    parser.add_argument("--unet-gguf", type=str, default="",
+                        help="OPTIONAL: the unsloth distilled Q6_K GGUF (abs, or "
+                             "relative) — enables request 'unet': 'gguf' "
+                             "(mmap'd, dequantized per-op; slower)")
     parser.add_argument("--clip", type=str, required=True,
                         help="gemma4-12b-with-proj text encoder (abs, or relative)")
     parser.add_argument("--video-vae", type=str, required=True,
@@ -993,8 +994,8 @@ def main() -> None:
                         format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     args = build_parser().parse_args()
     args.models_root = args.models_root.resolve()
-    args.unet_gguf = _resolve(args.unet_gguf, args.models_root)
-    args.unet_int8 = _resolve(args.unet_int8, args.models_root) if args.unet_int8 else None
+    args.unet_int8 = _resolve(args.unet_int8, args.models_root)
+    args.unet_gguf = _resolve(args.unet_gguf, args.models_root) if args.unet_gguf else None
     args.clip = _resolve(args.clip, args.models_root)
     args.video_vae = _resolve(args.video_vae, args.models_root)
     args.audio_vae = _resolve(args.audio_vae, args.models_root)

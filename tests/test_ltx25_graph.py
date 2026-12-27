@@ -48,7 +48,8 @@ def _load_server_module():
 _SERVER = _load_server_module()
 
 GRAPH_KWARGS = dict(
-    req_id="test00000001", unet_name="u.gguf", unet_class="UnetLoaderGGUF",
+    req_id="test00000001", unet_name="ltx-2.5-22b-distilled-transformer-"
+    "comfy-int8-convrot.safetensors", unet_class="UNETLoader",
     clip_name="gemma4-12b-with-proj.safetensors",
     video_vae_name="video-vae.safetensors",
     audio_vae_name="audio-vae.safetensors",
@@ -89,7 +90,7 @@ def test_official_two_stage_recipe_is_pinned():
             "distilled LTX-2.5 samples at CFG 1 on both modalities")
     assert {inp["sampler_name"] for _, inp in _find(g, "KSamplerSelect")} == \
         {"euler_ancestral"}
-    assert "UnetLoaderGGUF" in _classes(g) and "UNETLoader" not in _classes(g)
+    assert "UNETLoader" in _classes(g) and "UnetLoaderGGUF" not in _classes(g)
     assert _classes(g)[-1] == "SaveVideo"
     decode = _find(g, "VAEDecodeTiled")[0][1]
     assert (decode["tile_size"], decode["overlap"],
@@ -97,17 +98,26 @@ def test_official_two_stage_recipe_is_pinned():
         (512, 64, 64, 16)
 
 
-def test_int8_loader_variant():
-    """'unet': 'int8' swaps the GGUF loader for the resident UNETLoader on
-    the INT8-convrot safetensors — everything downstream identical."""
-    g = _build(unet_name="ltx-2.5-22b-distilled-transformer-comfy-"
-                         "int8-convrot.safetensors", unet_class="UNETLoader")
+def test_default_unet_is_resident_int8():
+    """The DEFAULT DiT is the INT8-convrot safetensors via UNETLoader
+    (VRAM-resident — no per-op GGUF dequant, no stage-to-stage thrash)."""
+    g = _build()
     unet = _find(g, "UNETLoader")
     assert len(unet) == 1 and _find(g, "UnetLoaderGGUF") == []
     assert unet[0][1]["weight_dtype"] == "default"
-    # the guider still consumes the same loader output slot
-    assert _find(g, "LTXVDualCFGGuider")[0][1]["model"] == \
-        [unet[0][0], 0]
+    assert unet[0][1]["unet_name"].endswith("comfy-int8-convrot.safetensors")
+    # the guiders consume the same loader output slot
+    assert _find(g, "LTXVDualCFGGuider")[0][1]["model"] == [unet[0][0], 0]
+
+
+def test_gguf_loader_is_opt_in():
+    """'unet': 'gguf' swaps the loader for UnetLoaderGGUF on the Q6_K file —
+    everything downstream identical (the GGUF lane is opt-in; no GGUF ships
+    by default since the owner removed the distilled Q6_K)."""
+    g = _build(unet_name="ltx-2.5-22b-distilled-Q6_K.gguf",
+               unet_class="UnetLoaderGGUF")
+    assert len(_find(g, "UnetLoaderGGUF")) == 1 and _find(g, "UNETLoader") == []
+    assert _find(g, "UnetLoaderGGUF")[0][1]["unet_name"].endswith("Q6_K.gguf")
 
 
 def test_official_two_stage_chain_shape():

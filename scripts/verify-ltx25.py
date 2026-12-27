@@ -219,9 +219,9 @@ def main():
                     default="all")
     ap.add_argument("--te-device", default="default",
                     help="text_encoder_device ('cpu' = RDNA3 workaround)")
-    ap.add_argument("--unet", default="gguf", choices=["gguf", "int8"],
-                    help="DiT loader: gguf (mmap'd Q6_K, default) or int8 "
-                         "(VRAM-resident safetensors fast path)")
+    ap.add_argument("--unet", default="int8", choices=["int8", "gguf"],
+                    help="DiT loader: int8 (VRAM-resident safetensors, "
+                         "default) or gguf (mmap'd Q6_K, opt-in)")
     args = ap.parse_args()
     api = args.api.rstrip("/") + "/v1/video/generations"
     OUT_DIR.mkdir(parents=True, exist_ok=True)
