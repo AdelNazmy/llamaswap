@@ -120,8 +120,11 @@ def run_take(api, name, request, meta_out):
         audio_path = OUT_DIR / f"{name}.audio.mp3"
         audio_path.write_bytes(base64.b64decode(data["audio"]))
     vram = [v for (_, v) in SAMPLES] if SAMPLES else []
-    meta = dict(data, wall_sec=round(wall, 1),
-                vram_peak_gib=round(max(vram) / GIB, 2) if vram else None)
+    meta = {k: v for k, v in data.items() if k not in ("video", "audio")}
+    meta.update(wall_sec=round(wall, 1),
+                vram_peak_gib=round(max(vram) / GIB, 2) if vram else None,
+                mp4=str(mp4_path),
+                soundtrack=str(audio_path) if audio_path else None)
     meta_out.write_text(json.dumps(meta, indent=2))
     print(f"  OK {mp4_path.name}  {mp4_path.stat().st_size / 2**20:.1f} MiB  "
           f"wall {wall:.1f}s (server elapsed {data.get('elapsed_sec')}s)  "
