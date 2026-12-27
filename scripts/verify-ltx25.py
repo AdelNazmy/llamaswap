@@ -161,7 +161,7 @@ def transcribe(api, wav_path):
     body += wav_path.read_bytes()
     body += f"\r\n--{boundary}--\r\n".encode()
     req = urllib.request.Request(
-        api.rsplit("/", 2)[0] + "/v1/audio/transcriptions", data=bytes(body),
+        api.rsplit("/v1/", 1)[0] + "/v1/audio/transcriptions", data=bytes(body),
         headers={"Content-Type":
                  f"multipart/form-data; boundary={boundary}"})
     with urllib.request.urlopen(req, timeout=600) as r:
