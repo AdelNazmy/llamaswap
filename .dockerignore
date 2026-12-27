@@ -4,3 +4,7 @@ __pycache__
 *.pyo
 .venv
 .env
+# the dashboard's page is built inside the image (Dockerfile dashboard-build
+# stage): the host's install and output never enter the build context
+dashboard/node_modules
+dashboard/dist

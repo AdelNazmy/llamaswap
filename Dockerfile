@@ -19,6 +19,19 @@
 # bases on the same distro instead of python:slim (noble, glibc 2.39 —
 # "version `GLIBC_2.43' not found"). Python runs in a venv at /opt/venv
 # (first on PATH), which also keeps `pip install` PEP 668-clean.
+# The dashboard's page (the browser UI served at /): React + Tailwind built by
+# Vite into one self-contained document — script, style and type inlined, no
+# asset requests, and no Node needed at runtime. The page asks its own origin
+# only (/health, /v1/models, /metrics, /v1/events), so it works inside the
+# container unchanged. app/main.py serves /app/dashboard/dist/index.html when
+# present and falls back to its tiny inline page when not.
+FROM node:22-slim AS dashboard-build
+WORKDIR /dashboard
+COPY dashboard/package.json dashboard/package-lock.json ./
+RUN npm ci --no-audit --no-fund
+COPY dashboard/ ./
+RUN npm run build
+
 FROM ubuntu:26.04
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -187,6 +200,8 @@ RUN chmod 0755 /usr/local/bin/docker-entrypoint.sh
 
 COPY app ./app
 COPY backend ./backend
+# The built dashboard page: one ~640 KB document (see the dashboard-build stage).
+COPY --from=dashboard-build /dashboard/dist/index.html ./dashboard/dist/index.html
 
 # opencode integration: the provider fragment + local skills installed by
 # scripts/install-opencode.py. deploy.sh uses the checkout on the host; the

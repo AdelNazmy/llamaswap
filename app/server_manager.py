@@ -76,10 +76,17 @@ class RoleServerManager:
         self._idle_task: Optional[asyncio.Task] = None
         # Timestamp until which idle unload is suppressed (X-Pin-Seconds).
         self._pinned_until: float = 0.0
-        if idle_unload_seconds > 0:
-            self._idle_task = asyncio.get_running_loop().create_task(
-                self._idle_watcher()
-            )
+        # The watcher always runs: the admin endpoints retune the idle
+        # window while the proxy runs (0 disables), so the task must exist
+        # regardless of the boot value.
+        self._idle_task = asyncio.get_running_loop().create_task(
+            self._idle_watcher()
+        )
+
+    def set_idle_unload_seconds(self, seconds: float) -> None:
+        """Live retune from PUT /admin/settings; the watcher re-reads the
+        attribute every tick, and 0 disables idle unload for the role."""
+        self._idle_unload_seconds = float(seconds)
 
     @property
     def name(self) -> Optional[str]:
@@ -358,6 +365,9 @@ class RoleServerManager:
                     continue
                 now = asyncio.get_running_loop().time()
                 if now < self._pinned_until:
+                    continue
+                # 0 means "never unload" (retunable live by the admin endpoints).
+                if self._idle_unload_seconds <= 0:
                     continue
                 elapsed = now - self._last_activity
                 if elapsed < self._idle_unload_seconds:
