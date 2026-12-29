@@ -40,9 +40,27 @@ rejected with `409` (see `LLAMASWAP_UNLOAD_AUDIO_ON_BIG_LLM`,
 still: the image, music, and video servers evict everyone, and yield to
 every other workload in turn.
 
+## The dashboard at a glance
+
+The proxy serves its own browser dashboard at `/` — no extra service, it
+talks to the same origin as the API.
+
+![llamaswap dashboard — overview](docs/images/dashboard-overview.png)
+**Overview** — KPI tiles (role servers ready, requests/s, tokens/s, VRAM
+budget, proxy health), request and token charts over a selectable window,
+a card per role showing what its manager holds right now, and the models
+table with load/unload actions plus per-model Prefill/Decode t/s columns.
+
+![llamaswap dashboard — Admin page](docs/images/dashboard-admin.png)
+**Admin** (`#/admin`) — the proxy's switches as grouped cards (idle
+lifecycle, audio guards, behavior, logging) with per-control save state and
+env-baseline defaults, a registry-reload button, and a two-step "Reset to
+env defaults". Changes apply to the running process without a redeploy
+(see "Runtime settings" below).
+
 ## How it works
 
-```
+```text
 OpenAI client (port 11434)
         │  /v1/chat/completions, /v1/embeddings,
         │  /v1/audio/speech(+ /stream), /v1/audio/transcriptions(+ /stream),
@@ -174,10 +192,10 @@ left running, and untagged residents are treated as same-GPU.
    is running: stop embedding, retry once, then best-effort relaunch
    embedding in the background.
 
-> The `audio_vram_guard` downgrade only fires when audio was *not* evicted —
-> i.e. `unload_audio_on_big_llm=false` keeps audio resident, or the smallest
-> LLM was requested while both audio roles hold VRAM. With the defaults, a
-> big LLM evicts audio at step 1 and is never downgraded.
+**Note:** the `audio_vram_guard` downgrade only fires when audio was *not*
+evicted — i.e. `unload_audio_on_big_llm=false` keeps audio resident, or the
+smallest LLM was requested while both audio roles hold VRAM. With the
+defaults, a big LLM evicts audio at step 1 and is never downgraded.
 
 **Audio** (`/v1/audio/speech`, `/v1/audio/transcriptions`,
 `/v1/audio/translations`) — in order:
@@ -377,7 +395,7 @@ refused with `409`.
 
 ## Layout
 
-```
+```text
 llamaswap/
 ├── backend/                  # model registry — one YAML per model
 │   ├── octen-embedding.yaml  # persistent embedding server
@@ -404,6 +422,7 @@ llamaswap/
 │   ├── embedding_manager.py  # persistent embedding llama-server lifecycle
 │   ├── server_manager.py     # on-demand per-role TTS/ASR/image/music/video lifecycle + swap + idle unload
 │   ├── proxy.py              # async reverse proxy (stream / raw / multipart)
+│   ├── metrics.py            # Prometheus counters/gauges + token & rate accounting
 │   └── main.py               # FastAPI routes (OpenAI API)
 ├── scripts/
 │   ├── download-models.sh    # fetch TTS/ASR/image model weights
@@ -839,30 +858,31 @@ cmake -S .  -B build -DGGML_HIP=1  -DCMAKE_BUILD_TYPE=Release  -DBUILD_SHARED_LI
 cmake --build build --parallel $(($(nproc) * 7 / 10)) --target audiocpp_server
 ```
 
-> The `backend:` field in `command.config_json` of every audio.cpp YAML
-> must match the build: `rocm` (alias `hip`) for a ROCm build, `cuda` for a
-> CUDA build. `audiocpp_server --version` prints the enabled backends, and
-> a mismatch fails the launch with *"HIP/CUDA backend requested but it is
-> not registered in this build"*. **The YAMLs in this tree are set to
-> `cuda`** (this deployment's audiocpp_server is the CUDA build on the
-> 4070 Ti). `audiocpp_server` also NEEDs `libcufft.so.12` at load time —
-> `scripts/stamp-cuda-closure.sh` stages it into the image alongside
-> libcudart/libcublas. A rebuild or backend flip means re-running
-> `./scripts/deploy.sh` (restage + restamp) **and** `docker restart
-> llamaswap` (the registry parses the YAMLs at startup).
->
-> The custom model set above only compiles the `outetts` + `qwen3_tts` + `qwen3_asr` + `supertonic` + `nemotron_asr`
-> loaders (small binary, fast build). To use the higher-quality families
-> below (Higgs Audio, IndexTTS, VibeVoice, VoxCPM2, Nemotron/Parakeet ASR,
-> ...), build with the **full model set** instead — drop the
-> `AUDIOCPP_MODEL_SET` / `AUDIOCPP_MODELS` flags entirely (larger binary,
-> ~2-3x longer compile):
->
-> ```bash
-> cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DENGINE_ENABLE_CUDA=ON \
->     -DAUDIOCPP_DEPLOYMENT_BUILD=ON
-> cmake --build build --parallel $(($(nproc) * 9 / 10)) --target audiocpp_server
-> ```
+**Note — backend/vendor match.** The `backend:` field in
+`command.config_json` of every audio.cpp YAML must match the build: `rocm`
+(alias `hip`) for a ROCm build, `cuda` for a CUDA build.
+`audiocpp_server --version` prints the enabled backends, and a mismatch
+fails the launch with *"HIP/CUDA backend requested but it is not registered
+in this build"*. **The YAMLs in this tree are set to `cuda`** (this
+deployment's audiocpp_server is the CUDA build on the 4070 Ti).
+`audiocpp_server` also NEEDs `libcufft.so.12` at load time —
+`scripts/stamp-cuda-closure.sh` stages it into the image alongside
+libcudart/libcublas. A rebuild or backend flip means re-running
+`./scripts/deploy.sh` (restage + restamp) **and** `docker restart
+llamaswap` (the registry parses the YAMLs at startup).
+
+The custom model set above only compiles the `outetts` + `qwen3_tts` + `qwen3_asr` + `supertonic` + `nemotron_asr`
+loaders (small binary, fast build). To use the higher-quality families
+below (Higgs Audio, IndexTTS, VibeVoice, VoxCPM2, Nemotron/Parakeet ASR,
+...), build with the **full model set** instead — drop the
+`AUDIOCPP_MODEL_SET` / `AUDIOCPP_MODELS` flags entirely (larger binary,
+~2-3x longer compile):
+
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DENGINE_ENABLE_CUDA=ON \
+    -DAUDIOCPP_DEPLOYMENT_BUILD=ON
+cmake --build build --parallel $(($(nproc) * 9 / 10)) --target audiocpp_server
+```
 
 ### Voice quality: recommended model families
 
@@ -908,22 +928,22 @@ state-of-the-art but 4B), `nemotron_asr` (Nemotron 3.5 ASR Streaming 0.6B,
 current default `qwen3_asr` (script: `asr`) remains the best accuracy/speed
 trade-off for zh/en.
 
-> **Kokoro note** (from the audio.cpp catalog): `kokoro_tts` is listed as
-> "integration" only — no loader is wired into the runtime, so it cannot
-> load Kokoro GGUFs today. Use a supported family above instead.
+**Kokoro note** (from the audio.cpp catalog): `kokoro_tts` is listed as
+"integration" only — no loader is wired into the runtime, so it cannot
+load Kokoro GGUFs today. Use a supported family above instead.
 
-> **VRAM:** the flagship families (4B Higgs Audio, Voxtral 4B) need several
-> GB on top of the chat model. Load a smaller chat model (e.g.
-> `qwen3.5-9b`) alongside them, or swap chat models per request — llamaswap
-> keeps only the requested model loaded per role.
+**VRAM:** the flagship families (4B Higgs Audio, Voxtral 4B) need several
+GB on top of the chat model. Load a smaller chat model (e.g.
+`qwen3.5-9b`) alongside them, or swap chat models per request — llamaswap
+keeps only the requested model loaded per role.
 
-> **Model downloads:** `download-models.sh` only covers the default bundles
-> (`tts`, `asr`, `whisper`, `tts-qwen3`). For any other family use audio.cpp's
-> model manager `audiocpp_model_manager install <package>` (see
-> [audio.cpp README](https://github.com/0xShug0/audio.cpp)) or grab the GGUF
-> from [audio-cpp/audio.cpp-gguf](https://huggingface.co/audio-cpp/audio.cpp-gguf)
-> into `/opt/models`, then add a `backend/<family>.yaml` mirroring
-> `outetts-tts.yaml` with the matching `family:` + `path:`.
+**Model downloads:** `download-models.sh` only covers the default bundles
+(`tts`, `asr`, `whisper`, `tts-qwen3`). For any other family use audio.cpp's
+model manager `audiocpp_model_manager install <package>` (see
+[audio.cpp README](https://github.com/0xShug0/audio.cpp)) or grab the GGUF
+from [audio-cpp/audio.cpp-gguf](https://huggingface.co/audio-cpp/audio.cpp-gguf)
+into `/opt/models`, then add a `backend/<family>.yaml` mirroring
+`outetts-tts.yaml` with the matching `family:` + `path:`.
 
 ```bash
 # Models (downloads the missing weights into /opt/models; re-run to fetch
@@ -1024,7 +1044,7 @@ binary, which natively speaks the OpenAI image API (`/v1/images/generations`,
   (`ggml`, `thirdparty/libwebp`, `thirdparty/libwebm`, the server webui).
 * ~25 GB free disk space for the FLUX weights plus build artifacts.
 
-```
+```bash
 mkdir -p /opt/stable-diffusion.cpp
 cd /opt/stable-diffusion.cpp
 git clone https://github.com/leejet/stable-diffusion.cpp .
@@ -1063,8 +1083,10 @@ re-try `te=vulkan1` after a stable-diffusion.cpp upgrade). Vulkan device
 order inside the container is stable: `vulkan0` = Intel iGPU, `vulkan1` =
 R9700, `vulkan2` = GeForce.
 
-> Note: if any model download failed it may reuire your login
-> The 401 Unauthorized error occurs because the FLUX.1-dev model is a gated repository on Hugging Face, requiring you to accept their terms and authenticate your download request.
+**Note:** if any model download failed it may require your login —
+the 401 Unauthorized error occurs because the FLUX.1-dev model is a gated
+repository on Hugging Face, requiring you to accept their terms and
+authenticate your download request.
 
 * Step 1: Accept the Terms on Hugging Face
 
@@ -1082,8 +1104,8 @@ R9700, `vulkan2` = GeForce.
 
   wget --header="Authorization: Bearer YOUR_HF_TOKEN_HERE" https://huggingface.co/black-forest-labs/FLUX.1-dev/resolve/main/ae.safetensors
 
-> Alternative: Use the huggingface-cli (Recommended)
-> Since you are already working inside a virtual environment (.venv), using the official Hugging Face CLI tool handles authentication and large downloads much more reliably than wget.
+**Alternative: Use the huggingface-cli (Recommended)**
+Since you are already working inside a virtual environment (.venv), using the official Hugging Face CLI tool handles authentication and large downloads much more reliably than wget.
 
 1. Install the CLI tool:
 
@@ -1359,9 +1381,12 @@ Notes:
   at `/`) in a `node:22` stage and bakes the one-file output in at
   `/app/dashboard/dist/index.html`; the container needs no Node at runtime.
   The page talks to its own origin (`/health`, `/v1/models`, `/metrics`,
-  `/v1/events`), so the published ports above serve it unchanged. `Dockerfile.update`
-  carries the identical stage, so update images and full rebuilds ship the
-  same page.
+  `/v1/events`), so the published ports above serve it unchanged (served
+  `Cache-Control: no-store`, so a new build shows up on refresh). The model
+  pages show per-model throughput: the latest request's prefill / decode
+  tok/s and the peak / low extremes recorded since proxy start.
+  `Dockerfile.update` carries the identical stage, so update images and full
+  rebuilds ship the same page.
 - The binary ends up at `build/bin/llama-server`; either run llama.cpp from
   its clone location or move it and update `binary:` in the model YAMLs.
 - Verify the GPU backend before pointing llamaswap at it — the server logs
@@ -1450,8 +1475,9 @@ required — Qwen3-TTS's in-context-learning (ICL) clone mode throws
 Today I'm excited to introduce a significant advancement in our software testing capabilities.
 ```
 
-> Keep the reference ≤ ~10 s; longer input is accepted but can dilute the
-> timbre. 24 kHz mono 16-bit is the format of the shipped reference.
+**Note:** keep the reference ≤ ~10 s; longer input is accepted but can
+dilute the timbre. 24 kHz mono 16-bit is the format of the shipped
+reference.
 
 ### 2. Wire the reference into the model
 
@@ -1551,7 +1577,7 @@ as for chat.
 | `POST /admin/settings/reset` | Drop every runtime override — the switches return to what the environment defines (admin) |
 | `POST /v1/reset` | Unload everything — chat LLM, TTS/ASR audio servers, the image, music, and video servers, and the persistent embedding server (admin). Returns the full post-reset `/health` snapshot; each backend boots again on its next request |
 | `GET /health` | Proxy, chat llama-server, embedding, TTS/ASR, image, music, and video status, plus registry warnings/degraded |
-| `GET /metrics` | Prometheus text metrics (load/unload/swap counts, durations, failures, HTTP requests, recovered tool calls, context-overflow trims, token usage) |
+| `GET /metrics` | Prometheus text metrics (load/unload/swap counts, durations, failures, HTTP requests, recovered tool calls, context-overflow trims, token usage, per-request prefill/decode tok/s) |
 | `GET /v1/events` | Server-sent events (`model_loaded` / `model_unloaded` / `swap` / `load_failed` / `settings_updated`) |
 | `GET /api/version` | Ollama version probe (`{"version": "0.5.0"}`) |
 | `GET /api/tags` | Ollama-compatible model list (one entry per registry model, with `size`, `digest`, `details`) |
@@ -1861,12 +1887,13 @@ environment baseline is dropped from the file, `POST /admin/settings/reset`
 returns everything to the env defaults, and the settings change is echoed
 on the `/v1/events` stream as `settings_updated`. Boot-time facts (ports,
 timeouts, temp dirs, keys) stay env-only — the Admin page shows them
-read-only.
+read-only (screenshot: "The dashboard at a glance" above).
 
 **Observability.** `GET /metrics` exposes Prometheus text counters
 (model loads/unloads/swaps, load durations, load failures, HTTP requests by
-route/status, tool-call outcomes, context-overflow trims, and token usage
-by model). Token usage comes as two counter families:
+route/status, tool-call outcomes, context-overflow trims, token usage by
+model, and per-request prefill/decode token rates). Token usage comes as
+two counter families:
 `llamaswap_tokens_session_total` counts since proxy start (resets on
 restart), and `llamaswap_tokens_total` the total since installation
 (session + SQLite-persisted totals, surviving restarts and container
@@ -1884,7 +1911,11 @@ Scrape with any Prometheus (`/metrics` is unauthenticated, like `/health`):
 
 `GET /v1/events` streams `model_loaded` / `model_unloaded` /
 `swap` / `load_failed` as server-sent events. `LLAMASWAP_LOG_JSON=true` emits
-one JSON object per log line for log shippers.
+one JSON object per log line for log shippers. Access-log lines for the
+polling endpoints (`/health`, `/v1/models`, `/metrics`,
+`/v1/registry/info`, plus open-webui's `/api/tags` and `/api/v1/models`)
+are suppressed so they don't drown the docker logs — every other request
+still logs one INFO line.
 
 **Preload / unload.** `POST /v1/models/{model}/load` warms a model ahead of
 time (so the first real request is instant); `POST /v1/models/{model}/unload`
@@ -1954,6 +1985,20 @@ llama-server for non-streaming, and for streams only when the request sets
 `stream_options.include_usage`); otherwise a chars/4 estimate of the
 request messages and the streamed text, the same estimator the overflow
 trim uses. Embeddings, TTS/ASR, image, and music traffic is not counted.
+
+**Per-request token rates.** When a backend reports its own timing for a
+response, the proxy records the prefill (prompt-eval) and decode tok/s per
+model on three gauge families on `GET /metrics`:
+`llamaswap_last_prefill_tps{model=}` / `llamaswap_last_decode_tps{model=}`
+hold the latest request's rates, and
+`llamaswap_token_rate_tps{model=,direction=input|output,stat=max|min}` the
+highest / lowest single-request rate seen since proxy start. Rates are read
+from a llama.cpp-style `timings` object (`prompt_per_second` /
+`predicted_per_second`) or an exl3-style `usage` object
+(`prompt_tokens_per_sec` / `completion_tokens_per_sec`), on streamed and
+non-streamed responses alike; a backend that reports no timing contributes
+nothing (a missing timing is never recorded as a zero rate). The dashboard's
+model page and the overview's models table surface the same numbers.
 
 ## Notes
 
