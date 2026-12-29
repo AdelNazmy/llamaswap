@@ -141,12 +141,20 @@ class _QuietAccessFilter(logging.Filter):
 
     open-webui (and other ollama-style clients) poll /api/tags every few
     seconds and probe /api/v1/models (a path llamaswap does not serve —
-    it lives on /v1/models), so those two INFO lines drown the docker
-    logs. Every OTHER request line still logs; flip a path to quiet it by
-    adding it to QUIET_PATHS.
+    it lives on /v1/models), and host-side monitors / the dashboard poll
+    /health, /v1/models, /metrics and /v1/registry/info, so these INFO
+    lines drown the docker logs. Every OTHER request line still logs;
+    flip a path to quiet it by adding it to QUIET_PATHS.
     """
 
-    QUIET_PATHS = ("/api/tags", "/api/v1/models")
+    QUIET_PATHS = (
+        "/api/tags",
+        "/api/v1/models",
+        "/health",
+        "/v1/models",
+        "/metrics",
+        "/v1/registry/info",
+    )
 
     def filter(self, record: logging.LogRecord) -> bool:
         # uvicorn.access logs '%s - "%s %s HTTP/%s" %d' -> args =
